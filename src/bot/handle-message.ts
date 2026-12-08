@@ -48,7 +48,7 @@ import {
   type AdminWriteOp,
 } from '../admin/ops';
 import { isGoalTerminal, UsageError } from '../agent/types';
-import { CLARIFY_BEFORE_ACT_INSTRUCTIONS, GRILLING_SKILL } from '../agent/bridge-instructions';
+import { BUSINESS_ELI5_INSTRUCTIONS, CLARIFY_BEFORE_ACT_INSTRUCTIONS } from '../agent/bridge-instructions';
 import {
   getMaxConcurrentRuns,
   getPendingPolicy,
@@ -194,6 +194,7 @@ import { buildScopeGrantUrl, JOIN_GROUP_SCOPES } from '../config/scopes';
 import { validateAppCredentials } from '../utils/feishu-auth';
 import {
   defaultNoMention,
+  effectiveAnswerStyle,
   getProjectByChatId,
   getProjectByName,
   listProjects,
@@ -1314,16 +1315,17 @@ export function createOrchestrator(
   /** Thread-start options for the project's write gate and clarification policy. */
   function projectAgentOptions(
     project: Project | undefined,
-  ): Pick<StartThreadOptions, 'commandApprover' | 'extraInstructions' | 'skills'> {
+  ): Pick<StartThreadOptions, 'commandApprover' | 'extraInstructions'> {
     const instructions: string[] = [];
+    if (project && effectiveAnswerStyle(project) === 'business') instructions.push(BUSINESS_ELI5_INSTRUCTIONS);
     if (project?.writeGate) instructions.push(WRITE_GATE_INSTRUCTIONS);
     if (project?.clarifyBeforeAct) instructions.push(CLARIFY_BEFORE_ACT_INSTRUCTIONS);
+    if (project?.agentInstructions?.trim()) instructions.push(project.agentInstructions.trim());
     return {
       ...(project?.writeGate
         ? { commandApprover: writeGate.approverFor((threadId) => gateRuns.get(threadId), project.cwd) }
         : {}),
       ...(instructions.length > 0 ? { extraInstructions: instructions.join('\n\n') } : {}),
-      ...(project?.clarifyBeforeAct ? { skills: [GRILLING_SKILL] } : {}),
     };
   }
 
@@ -1754,6 +1756,7 @@ export function createOrchestrator(
           // ref was resolved against `/` and rejected as image-outside-cwd.
           cwd: project?.cwd ?? prior?.cwd ?? fallbackCwd,
           mode: perm.mode,
+          businessMode: effectiveAnswerStyle(project) === 'business',
           summary: stripFileTokens(summaryText ?? text).slice(0, 80) || '(本轮任务)',
           requesterOpenId: msg.senderId,
           requestedAt: msg.createTime || tIntake,
@@ -1953,6 +1956,7 @@ export function createOrchestrator(
         effort,
         cwd,
         mode: perm.mode,
+        businessMode: effectiveAnswerStyle(project) === 'business',
         summary: stripFileTokens(text).slice(0, 80) || '(空)',
         requesterOpenId: msg.senderId,
         requestedAt: msg.createTime || tIntake,
@@ -4142,6 +4146,7 @@ export function createOrchestrator(
     /** The turn's permission mode; a `full` project may reference images outside
      * {@link cwd} (see ../card/outbound-images). */
     mode?: PermissionMode;
+    businessMode?: boolean;
     summary?: string;
     /** who triggered this run (for ⏹/⚙️ ownership gating) */
     requesterOpenId?: string;
@@ -4452,6 +4457,7 @@ export function createOrchestrator(
           voiceMessages: currentTurn.voice ? [currentTurn.voice] : [],
           requesterOpenId: currentTurn.requesterOpenId,
           showTools: render.showTools,
+          businessMode: opts.businessMode === true,
           completionReminder: completionReminderView(state),
           // 模型显示档位：footnote 本轮 model·推理强度；always 档终态卡也保留。
           ...(modelDisp !== 'off' && turnModel
@@ -5127,6 +5133,7 @@ export function createOrchestrator(
         progressTitle: '分析问题',
         requesterOpenId: opts.requesterOpenId,
         showTools: render.showTools,
+        businessMode: opts.businessMode === true,
         goalControls: true,
         ...(goalModelDisp !== 'off' && opts.model
           ? { model: opts.model, effort: opts.effort, modelOnTerminal: goalModelDisp === 'always' }

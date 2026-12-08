@@ -179,6 +179,8 @@ npm test            # vitest
 
 每个 PR 自动在 **macOS / Windows / Linux × Node 20 / 22 / 24** 上检查类型、构建并运行测试。Node 24 任务还执行隔离的系统服务启动测试；不需要飞书凭据或模型账号。测试覆盖范围、虚拟机验收步骤及本地运行方式见 [跨平台验证指南](docs/testing/cross-platform-ci.md)。
 
+修改执行提示或业务卡片时，按[连续执行与业务卡片验收](docs/testing/execution-continuity.md)核对授权范围、进度与最终结果展示。
+
 ---
 
 ## 💬 文档 & 交流
