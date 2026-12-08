@@ -22,7 +22,21 @@ export function buildProcessBody(
   blocks: readonly Block[],
   images?: ReadonlyMap<string, string>,
   componentBudget = PROCESS_COMPONENT_BUDGET,
+  opts: { business?: boolean } = {},
 ): CardElement[] {
+  if (opts.business) {
+    const tools = blocks.flatMap(block => block.kind === 'tool' ? [block.tool] : []);
+    if (!tools.length) return [];
+    const failed = tools.filter(tool => tool.status === 'error').length;
+    const running = tools.filter(tool => tool.status === 'running').length;
+    const done = tools.length - failed - running;
+    const summary = [
+      done ? `${done} 次工具调用已返回` : '',
+      running ? `${running} 次调用执行中` : '',
+      failed ? `${failed} 次调用未成功` : '',
+    ].filter(Boolean);
+    return [markdown(summary.join('，'))];
+  }
   const rich = processUnits(blocks, false, images);
   const richElements = rich.map(unit => unit.element);
   if (fitsProcessBudget(richElements, 0, componentBudget)) return richElements;

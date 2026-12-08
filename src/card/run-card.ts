@@ -119,6 +119,8 @@ export interface RunCardState {
   requesterOpenId?: string;
   /** drop tool blocks from the render (pref) */
   showTools?: boolean;
+  /** Business mode keeps only current progress and puts the final result first. */
+  businessMode?: boolean;
   /** model id for the bottom-right「模型 · 推理强度」footnote (e.g. 'gpt-5.5'); set
    * when 模型显示 is running OR always. Absent ⇒ no footnote (default / off). */
   model?: string;
@@ -225,10 +227,10 @@ function runTypography(element: CardElement): CardElement {
 function renderRunning(state: RunState, rc: RunCardState): CardElement[] {
   const elements: CardElement[] = [];
 
-  const answerIdx = currentAnswerIndex(state.blocks);
+  const answerIdx = rc.businessMode ? lastTextIndex(state.blocks) : currentAnswerIndex(state.blocks);
   const processBlocks = state.blocks.filter((b, i) =>
     i !== answerIdx && b.kind !== 'reasoning' && (rc.showTools !== false || b.kind !== 'tool'));
-  const process = buildProcessBody(processBlocks, rc.images);
+  const process = rc.businessMode ? [] : buildProcessBody(processBlocks, rc.images);
   const title = processTitle(state.terminal, runElapsedMs(state), rc.progressTitle);
   if (process.length) elements.push(processPanel(title, process, true));
   else if (state.startedAt !== undefined) elements.push(md(`<font color='grey'>${title}</font>`));
@@ -315,10 +317,11 @@ function renderTerminal(state: RunState, rc: RunCardState): CardElement[] {
   const blocks = rc.showTools === false ? processBlocks.filter((b) => b.kind !== 'tool') : processBlocks;
   const processBudget = rc.localFiles?.links.length
     ? Math.max(10, Math.min(PROCESS_COMPONENT_BUDGET, 170 - fileComponentCount(answerElements))) : PROCESS_COMPONENT_BUDGET;
-  const processEls = buildProcessBody(blocks, rc.images, processBudget);
+  const processEls = buildProcessBody(blocks, rc.images, processBudget, { business: rc.businessMode });
   const title = processTitle(state.terminal, runElapsedMs(state), rc.progressTitle);
-  if (processEls.length) elements.push(processPanel(title, processEls, false));
-  else if (state.startedAt !== undefined) elements.push(md(`<font color='grey'>${title}</font>`));
+  const processElements = processEls.length ? [processPanel(title, processEls, false)]
+    : state.startedAt !== undefined ? [md(`<font color='grey'>${title}</font>`)] : [];
+  if (!rc.businessMode) elements.push(...processElements);
 
   // Terminal answer. A reply that TABLES its data goes through the report
   // renderer: card markdown has no tables, so `| a | b |` would otherwise show up
@@ -329,6 +332,7 @@ function renderTerminal(state: RunState, rc: RunCardState): CardElement[] {
   // project, missing/oversized file, failed upload) renders as text — never raw
   // `![](…)`, which the client would resolve as a broken image node.
   if (answer) elements.push(...answerElements);
+  if (rc.businessMode) elements.push(...processElements);
 
   if (rc.continued) {
     elements.push(noteMd('已接收补充，后续输出见下一张卡片'));

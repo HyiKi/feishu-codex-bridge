@@ -7,6 +7,8 @@ import type { AgentEvent, AgentInput } from '../src/agent/types';
 const fake = vi.hoisted(() => ({
   groupMode: 'single' as 'single' | 'multi',
   clarifyBeforeAct: false,
+  answerStyle: 'business' as 'business' | 'technical',
+  agentInstructions: '',
   backend: { capabilities: { steer: true }, id: 'codex', listModels: vi.fn(async () => []), resumeThread: vi.fn(), startThread: vi.fn() },
   voice: vi.fn(async (_channel: unknown, msg: NormalizedMessage) => ({ text: '语音正文', voice: { messageId: msg.messageId, text: '语音正文', transcribed: true } })),
   live: vi.fn(),
@@ -20,7 +22,7 @@ vi.mock('../src/core/logger', () => ({ log: fake.log, withTrace: (_ctx: unknown,
 vi.mock('../src/agent', async (original) => ({ ...await original<object>(), createBackend: () => fake.backend }));
 vi.mock('../src/project/registry', async (original) => ({
   ...await original<object>(),
-  getProjectByChatId: async () => ({ name: 'test', chatId: 'chat', cwd: '/test', groupMode: fake.groupMode, clarifyBeforeAct: fake.clarifyBeforeAct }),
+  getProjectByChatId: async () => ({ name: 'test', chatId: 'chat', cwd: '/test', groupMode: fake.groupMode, clarifyBeforeAct: fake.clarifyBeforeAct, answerStyle: fake.answerStyle, agentInstructions: fake.agentInstructions }),
 }));
 vi.mock('../src/bot/session-store', async (original) => ({
   ...await original<object>(),
@@ -113,6 +115,8 @@ beforeEach(() => {
   vi.clearAllMocks();
   fake.groupMode = 'single';
   fake.clarifyBeforeAct = false;
+  fake.answerStyle = 'business';
+  fake.agentInstructions = '';
   fake.voice.mockReset().mockImplementation(async (_channel, msg) => voiceResult('语音正文', msg.messageId));
   fake.backend.capabilities.steer = true;
   fake.final.mockReset().mockResolvedValue(true);
@@ -128,7 +132,7 @@ afterEach(async () => {
 const until = (check: () => void) => vi.waitFor(check, { interval: 5 });
 
 describe('message queue lifecycle', () => {
-  it('attaches the grilling skill and clarification policy when the project opts in', async () => {
+  it('loads material-decision guidance without attaching an interview skill', async () => {
     fake.clarifyBeforeAct = true;
     const run = thread();
     fake.backend.resumeThread.mockResolvedValue(run.t);
@@ -138,10 +142,43 @@ describe('message queue lifecycle', () => {
     await until(() => expect(fake.backend.resumeThread).toHaveBeenCalledOnce());
 
     expect(fake.backend.resumeThread).toHaveBeenCalledWith(expect.objectContaining({
-      skills: [{ name: 'grilling', path: expect.stringContaining('/.agents/skills/grilling/SKILL.md') }],
       extraInstructions: expect.stringContaining('执行前置澄清'),
     }));
+    expect(fake.backend.resumeThread.mock.calls[0]?.[0]).not.toHaveProperty('skills');
 
+    run.turns[0]!.resolve();
+  });
+
+  it('loads project guidance and carries business mode into the final card', async () => {
+    fake.agentInstructions = '从本项目入口加载唯一 owner';
+    const run = thread();
+    fake.backend.resumeThread.mockResolvedValue(run.t);
+    const o = setup('queue');
+    await o.onMessage(message('继续核验面单'));
+    await until(() => expect(run.consumed).toHaveLength(1));
+    expect(fake.backend.resumeThread).toHaveBeenCalledWith(expect.objectContaining({
+      extraInstructions: expect.stringContaining(fake.agentInstructions),
+    }));
+    run.emit({ type: 'text', itemId: 'start', text: '我将核对面单。' });
+    run.emit({ type: 'tool_use', itemId: 'verify', title: 'verify-label' });
+    run.emit({ type: 'tool_result', itemId: 'verify', exitCode: 0 });
+    run.emit({ type: 'text', itemId: 'answer', text: '原单面单已验证可用。' });
+    run.turns[0]!.resolve();
+    await until(() => expect(fake.log.info).toHaveBeenCalledWith('card', 'final', expect.anything()));
+    const final = JSON.stringify(fake.final.mock.calls);
+    expect(final).toContain('原单面单已验证可用');
+    expect(final).not.toContain('我将核对面单');
+    expect(final).not.toContain('阶段性记录');
+  });
+
+  it('keeps technical projects out of the business answer profile', async () => {
+    fake.answerStyle = 'technical';
+    const run = thread();
+    fake.backend.resumeThread.mockResolvedValue(run.t);
+    const o = setup('queue');
+    await o.onMessage(message('查看实现细节'));
+    await until(() => expect(run.consumed).toHaveLength(1));
+    expect(fake.backend.resumeThread.mock.calls[0]?.[0].extraInstructions ?? '').not.toContain('业务展示模式');
     run.turns[0]!.resolve();
   });
 

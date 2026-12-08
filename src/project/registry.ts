@@ -55,10 +55,13 @@ export interface Project {
    * for an admin to approve them on a Feishu card, with no time limit.
    * Codex backend only. */
   writeGate?: boolean;
-  /** Per-turn clarification policy: attach the grilling skill to every turn and
-   * ask before acting when a task has side effects or unresolved decisions.
-   * Prompt-level only; the write gate remains the hard boundary. Codex only. */
+  /** Clarify only material decisions that cannot be resolved from the request
+   * or project evidence. Prompt-level only; does not attach interview skills. */
   clarifyBeforeAct?: boolean;
+  /** Business replies show one outcome with compact progress. */
+  answerStyle?: 'business' | 'technical';
+  /** Additional project routing and execution guidance. */
+  agentInstructions?: string;
   /** agent backend id for this project (see src/agent/index.ts registry).
    * Omitted on old/normal data → the codex default (DEFAULT_BACKEND_ID — historical path,
    * zero behavior change). Routed per project in createOrchestrator's
@@ -88,6 +91,10 @@ export interface Project {
  */
 export function defaultNoMention(p: Pick<Project, 'kind' | 'origin'>): boolean {
   return !((p.origin ?? 'created') === 'joined' && (p.kind ?? 'multi') === 'single');
+}
+
+export function effectiveAnswerStyle(p: Pick<Project, 'answerStyle'> | undefined): 'business' | 'technical' {
+  return p?.answerStyle === 'technical' ? 'technical' : 'business';
 }
 
 /**
