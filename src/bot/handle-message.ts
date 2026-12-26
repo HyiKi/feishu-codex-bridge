@@ -317,11 +317,11 @@ async function fetchChatMembers(channel: LarkChannel, chatId: string): Promise<{
     });
     const out: { openId: string; name: string }[] = [];
     for (const it of r.data?.items ?? []) {
-      if (it.member_id) out.push({ openId: it.member_id, name: it.name || `…${it.member_id.slice(-6)}` });
+      if (it.member_id) out.push({ openId: it.member_id, name: it.name || it.member_id });
     }
     return out;
   } catch (err) {
-    log.info('console', 'fetch-members-fail', { chatId: chatId.slice(-6), err: String(err) });
+    log.info('console', 'fetch-members-fail', { chatId, err: String(err) });
     return [];
   }
 }
@@ -459,8 +459,6 @@ export interface QueuedTurn {
   requestedAt: number;
   /** Clean user-authored label; never derive reminder copy from woven input. */
   summary?: string;
-  /** False for a synthetic approval continuation; see WriteGateRunContext. */
-  allowAdminWriteBypass?: boolean;
 }
 
 /** Switch the mutable session control state to a queued follow-up. Exported as
@@ -1036,7 +1034,7 @@ export function createOrchestrator(
     // single 整群;非项目群一律不响应非 @ 消息。
     if (!msg.mentionedBot && !(project && shouldRespondWithoutMention(project, msg))) return;
     if (!isChatAllowed(cfg, msg.chatId) || !isUserAllowedInProject(cfg, project, msg.senderId)) {
-      log.info('intake', 'reject', { reason: 'not_allowed', chatId: msg.chatId.slice(-6) });
+      log.info('intake', 'reject', { reason: 'not_allowed', chatId: msg.chatId });
       return;
     }
 
@@ -1044,7 +1042,7 @@ export function createOrchestrator(
     // the admin hasn't finished binding in DM yet). Don't run codex in the
     // fallback cwd for an unbound group — only nudge toward binding when @ed.
     if (!project) {
-      log.info('intake', 'unbound-group', { chatId: msg.chatId.slice(-6), atBot: msg.mentionedBot });
+      log.info('intake', 'unbound-group', { chatId: msg.chatId, atBot: msg.mentionedBot });
       if (msg.mentionedBot) {
         await channel
           .send(
@@ -1305,9 +1303,6 @@ export function createOrchestrator(
   // Per-run posting context, keyed by the codex thread id; looked up per command
   // so a long-lived thread always posts approvals under the run that is live now.
   const gateRuns = new Map<string, WriteGateRunContext>();
-  // Bridge-generated turns can carry an admin sender without being initiated by
-  // that admin. Keep those out of the admin write bypass (approval continuation).
-  const noAdminWriteBypass = new WeakSet<NormalizedMessage>();
   const writeGate = new WriteGate({
     channel,
     isAdmin: (openId) => isAdmin(cfg, openId),
@@ -1350,7 +1345,6 @@ export function createOrchestrator(
       threadId: flat ? undefined : key.replace(/#(admin|guest)$/, ''),
       createTime: Date.now(),
     };
-    noAdminWriteBypass.add(synthetic);
     log.info('write-gate', 'continue', { key });
     await handleTurn(synthetic, text, key, flat, project, turnPerm(project, approval.requesterOpenId ?? approval.approverOpenId));
   }
@@ -1602,7 +1596,6 @@ export function createOrchestrator(
     const titleSource: SessionTitleSource = goal
       ? { text, rawContentType: 'text' }
       : sessionTitleSourceFromMessage(msg, summaryText ?? text);
-    const allowAdminWriteBypass = !noAdminWriteBypass.has(msg);
     const existing = active.get(sessionKey);
     if (existing) {
       // A goal can't co-run with (or queue behind) a turn on the same session —
@@ -1629,7 +1622,6 @@ export function createOrchestrator(
         requesterOpenId: msg.senderId,
         requestedAt: msg.createTime || Date.now(),
         summary: stripFileTokens(summaryText ?? text).slice(0, 80) || undefined,
-        allowAdminWriteBypass,
       });
       log.info('intake', 'queued', { depth: existing.queue.length });
       return;
@@ -1861,7 +1853,6 @@ export function createOrchestrator(
           summary: stripFileTokens(summaryText ?? text).slice(0, 80) || '(本轮任务)',
           requesterOpenId: msg.senderId,
           requestedAt: msg.createTime || tIntake,
-          allowAdminWriteBypass,
           // 编织完成 → turn/start 之间不再读盘：首轮直接用预取的会话记录
           // （新会话及旧单会话的缺失值由上面的 model/effort 补齐）。
           firstRec: prior ?? null,
@@ -3943,7 +3934,7 @@ export function createOrchestrator(
       if (!dmAdmin(evt.operator?.openId)) return;
       const manual = String(formValue?.open_id ?? '').trim();
       const id = manual.startsWith('ou_') ? manual : pickOpenId(formValue);
-      log.info('console', 'admin-add', { picked: id?.slice(-6) ?? null });
+      log.info('console', 'admin-add', { picked: id ?? null });
       void (async () => {
         if (id) {
           await writePreferences((preferences) => {
@@ -3998,7 +3989,7 @@ export function createOrchestrator(
       const name = typeof value.n === 'string' ? value.n : '';
       const manual = String(formValue?.open_id ?? '').trim();
       const id = manual.startsWith('ou_') ? manual : pickOpenId(formValue);
-      log.info('console', 'allow-add', { project: name, picked: id?.slice(-6) ?? null });
+      log.info('console', 'allow-add', { project: name, picked: id ?? null });
       void (async () => {
         // 函数式 updater：在 registry 临界区内基于最新盘值 append 去重，避免并发丢更新。
         if (id) await updateProject(name, (p) => ({ allowedUsers: Array.from(new Set([...(p.allowedUsers ?? []), id])) }));
@@ -4309,9 +4300,6 @@ export function createOrchestrator(
     summary?: string;
     /** who triggered this run (for ⏹/⚙️ ownership gating) */
     requesterOpenId?: string;
-    /** Whether a real admin sender may bypass the write gate. Defaults to true;
-     * synthetic approval continuations set false. */
-    allowAdminWriteBypass?: boolean;
     /** wall-clock origin for completion reminders; normally the inbound
      * message's createTime, so global/session queueing is included. */
     requestedAt?: number;
@@ -4445,7 +4433,6 @@ export function createOrchestrator(
       replyTo: opts.replyTo,
       replyInThread: opts.flat ? false : (opts.replyInThread ?? Boolean(opts.knownThreadId)),
       requesterOpenId: opts.requesterOpenId,
-      allowAdminWriteBypass: opts.allowAdminWriteBypass !== false,
       sessionKey: () => topicThreadId,
     });
 
@@ -4565,7 +4552,6 @@ export function createOrchestrator(
         requesterOpenId: opts.requesterOpenId,
         requestedAt: opts.requestedAt ?? Date.now(),
         summary: opts.summary,
-        allowAdminWriteBypass: opts.allowAdminWriteBypass,
       };
       let replyTo = opts.replyTo;
       let replyInThread = opts.flat ? false : (opts.replyInThread ?? Boolean(opts.knownThreadId));
@@ -4577,7 +4563,6 @@ export function createOrchestrator(
           replyTo,
           replyInThread,
           requesterOpenId: currentTurn.requesterOpenId,
-          allowAdminWriteBypass: currentTurn.allowAdminWriteBypass !== false,
           sessionKey: () => topicThreadId,
         });
         if (titleTurnAttempted && !titleStart && opts.titleJobKey) {
@@ -5172,7 +5157,6 @@ export function createOrchestrator(
       replyTo: opts.replyTo,
       replyInThread: opts.flat ? false : (opts.replyInThread ?? Boolean(opts.knownThreadId)),
       requesterOpenId: opts.requesterOpenId,
-      allowAdminWriteBypass: opts.allowAdminWriteBypass !== false,
       sessionKey: () => topicThreadId,
     });
 
@@ -5603,7 +5587,7 @@ export function createOrchestrator(
       // 且 slice 不会在 undefined 上抛 TypeError。
       const operatorId = evt.operator?.openId ?? '';
       if (!isAdmin(cfg, operatorId))
-        return log.info('comment', 'skip', { reason: 'not-admin', sender: operatorId.slice(-6) || '(unknown)' });
+        return log.info('comment', 'skip', { reason: 'not-admin', sender: operatorId || '(unknown)' });
 
       const resolved = await resolveComment(channel, evt);
       if (!resolved) return log.info('comment', 'skip', { reason: 'no-target-or-empty' });
@@ -5809,11 +5793,11 @@ export function createOrchestrator(
     await withTrace({ chatId: evt.chatId }, async () => {
       const op = evt.operator?.openId;
       if (await getProjectByChatId(evt.chatId)) {
-        log.info('intake', 'bot-added-bound', { chatId: evt.chatId.slice(-6) });
+        log.info('intake', 'bot-added-bound', { chatId: evt.chatId });
         return;
       }
       if (!op || !isAdmin(cfg, op)) {
-        log.info('intake', 'bot-added-nonadmin', { chatId: evt.chatId.slice(-6), op: op?.slice(-6) });
+        log.info('intake', 'bot-added-nonadmin', { chatId: evt.chatId, op });
         return;
       }
       // Best-effort group name (needs im:chat:readonly); the bind card's name is
@@ -5831,7 +5815,7 @@ export function createOrchestrator(
         false,
         'open_id',
       ).catch((err) => log.fail('intake', err, { phase: 'bot-added-bindcard' }));
-      log.info('intake', 'bot-added', { chatId: evt.chatId.slice(-6), op: op.slice(-6), named: Boolean(name) });
+      log.info('intake', 'bot-added', { chatId: evt.chatId, op, named: Boolean(name) });
     }).catch((err) => log.fail('intake', err, { phase: 'bot-added' }));
   }
 
@@ -5849,7 +5833,7 @@ export function createOrchestrator(
     // undefined when the entry is already gone.
     const removed = await removeProject(project.name);
     if (!removed) return;
-    log.info('intake', 'bot-removed-unbind', { name: removed.name, chatId: chatId.slice(-6) });
+    log.info('intake', 'bot-removed-unbind', { name: removed.name, chatId });
     if (removed.addedBy) {
       await channel.rawClient.im.v1.message
         .create({
@@ -5890,7 +5874,7 @@ export function createOrchestrator(
         // 与 RC.stop 相同的 owner-or-admin 门（杀别人的 run 限发起人/管理员，
         // design §5）。事件体不带 chat_id，拒绝只记日志、不回贴。
         if (op !== running.requesterOpenId && !isAdmin(cfg, op)) {
-          log.info('intake', 'reaction-denied', { emoji: evt.emojiType, op: op.slice(-6) });
+          log.info('intake', 'reaction-denied', { emoji: evt.emojiType, op });
           return;
         }
         running.interrupt?.();
@@ -5904,7 +5888,7 @@ export function createOrchestrator(
       // 随手点赞的群友不该烧一轮 codex：续轮与 run 控件同门（发起人或管理员），
       // 且会话/用户仍须在白名单内（与真发一条消息的门禁一致）。
       if (op !== rc.requesterOpenId && !isAdmin(cfg, op)) {
-        log.info('intake', 'reaction-denied', { emoji: evt.emojiType, op: op.slice(-6) });
+        log.info('intake', 'reaction-denied', { emoji: evt.emojiType, op });
         return;
       }
       const rec = await getSession(sessionKey);
@@ -5929,7 +5913,7 @@ export function createOrchestrator(
         threadId: flat ? undefined : sessionKey.replace(/#(admin|guest)$/, ''),
         createTime: Date.now(),
       };
-      log.info('intake', 'reaction-continue', { key: sessionKey, op: op.slice(-6) });
+      log.info('intake', 'reaction-continue', { key: sessionKey, op });
       // 权限档随会话原发起人（LIVE 线程本就钉死在 thread/start 的沙箱档；
       // recreate 兜底时也不该因点赞者身份升降档）。
       await handleTurn(synthetic, '继续', sessionKey, flat, project, turnPerm(project, rc.requesterOpenId ?? op));
@@ -5953,7 +5937,7 @@ export function createOrchestrator(
     // raw-tap 绕过 SDK 的内建去重（at-least-once 重推会双开菜单卡）——有 event_id
     // 就按它去重；没有则照常放行（同一菜单点两下本就该出两张卡）。
     if (evt.eventId && seenInbound.seen(`menu:${evt.eventId}`)) return;
-    log.info('intake', 'bot-menu', { key: evt.eventKey, op: op.slice(-6) });
+    log.info('intake', 'bot-menu', { key: evt.eventKey, op });
     if (!isAdmin(cfg, op)) {
       await channel.rawClient.im.v1.message
         .create({

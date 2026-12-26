@@ -15,7 +15,7 @@ import { webConsoleUrl } from '../web/discovery';
 export async function handleDmConsole(channel: LarkChannel, cfg: AppConfig, msg: NormalizedMessage): Promise<void> {
   await withTrace({ chatId: msg.chatId, msgId: msg.messageId }, async () => {
     if (!isAdmin(cfg, msg.senderId)) {
-      log.info('console', 'deny', { sender: msg.senderId.slice(-6) });
+      log.info('console', 'deny', { sender: msg.senderId });
       await channel
         .send(msg.chatId, { markdown: '⛔ 仅管理员可在私聊里管理项目。' }, { replyTo: msg.messageId })
         .catch(() => undefined);

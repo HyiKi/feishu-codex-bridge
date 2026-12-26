@@ -41,6 +41,7 @@ const CODE_SQL_WRITE_RE =
 
 const CODE_HTTP_WRITE: Array<[RegExp, string]> = [
   [/\b(?:requests|httpx|axios|got|ky|superagent|aiohttp|session|client|http|https|api)\w*\s*\.\s*(?:post|put|patch|delete)\s*\(/i, '脚本中的 HTTP 写请求'],
+  [/\b[A-Za-z_$][\w$]*\s*\.\s*request\s*\(\s*['"](?:POST|PUT|PATCH|DELETE)['"]/i, '脚本中的 HTTP 写请求'],
   [/\bmethod['"]?\s*[:=]\s*['"](?:POST|PUT|PATCH|DELETE)['"]/i, '脚本中的 HTTP 写方法'],
 ];
 

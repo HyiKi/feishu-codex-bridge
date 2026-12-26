@@ -36,10 +36,6 @@ export interface WriteGateRunContext {
   /** bridge session key of the run; read lazily because a new topic only gets
    * its real key once its first card exists */
   sessionKey?: () => string | undefined;
-  /** False for bridge-generated continuation turns (for example an approval
-   * follow-up): those carry an admin sender id but were not initiated by that
-   * admin, so they must not inherit the admin write bypass. Defaults to true. */
-  allowAdminWriteBypass?: boolean;
 }
 
 export interface WriteGateApproval {
@@ -118,7 +114,8 @@ export function buildWriteGateCard(input: WriteGateCardInput): CardObject {
 }
 
 /**
- * ERP write gate. A write initiated by an admin runs directly. For any other
+ * ERP write gate. A write initiated by an admin runs directly, including the
+ * continuation turn created after the admin approves a request. For any other
  * sender, a gated command is NOT held open: the approver answers "refused" at
  * once (so the agent's turn finishes and tells people what needs approving) and
  * an approval card is posted. When an admin clicks 批准, a one-time grant for
@@ -163,12 +160,11 @@ export class WriteGate {
         log.warn('write-gate', 'no-run-context', { reasons: verdict.reasons.length });
         return false;
       }
-      if (
-        run.allowAdminWriteBypass !== false &&
-        run.requesterOpenId &&
-        this.opts.isAdmin(run.requesterOpenId)
-      ) {
-        log.info('write-gate', 'admin-bypass', { reasons: verdict.reasons.length });
+      if (run.requesterOpenId && this.opts.isAdmin(run.requesterOpenId)) {
+        log.info('write-gate', 'admin-bypass', {
+          reasons: verdict.reasons.length,
+          by: run.requesterOpenId,
+        });
         return true;
       }
       if (!this.pendingKeys.has(key)) this.request(run, req.command, verdict.reasons, key);
@@ -234,7 +230,7 @@ export class WriteGate {
 
   private async decide(entry: Pending, approve: boolean, openId: string): Promise<void> {
     this.drop(entry);
-    log.info('write-gate', 'verdict', { verdict: approve ? 'approved' : 'denied', by: openId.slice(-6) });
+    log.info('write-gate', 'verdict', { verdict: approve ? 'approved' : 'denied', by: openId });
     void this.repaint(entry, approve ? 'approved' : 'denied', openId);
     if (!approve) return;
     this.grants.add(entry.key);
@@ -274,7 +270,7 @@ export class WriteGate {
       const openId = ctx.evt.operator?.openId ?? '';
       if (!openId || !this.opts.isAdmin(openId) || this.opts.isChatAllowed?.(entry.chatId) === false) {
         reply(`⚠️ ${WRITE_GATE_DENIED_NOTICE}`, entry.replyInThread);
-        log.info('write-gate', 'click-rejected', { by: openId.slice(-6) });
+        log.info('write-gate', 'click-rejected', { by: openId });
         return;
       }
       void this.decide(entry, approve, openId);
@@ -292,4 +288,5 @@ export const WRITE_GATE_INSTRUCTIONS = [
   '遇到这种拒绝时：不要重试、不要换命令或工具、不要改写成脚本绕过；在本轮回复里说清楚「需要管理员批准什么」',
   '（环境、目标、原值/新值，以及你准备执行的操作），提醒管理员到审批卡上点击批准或拒绝，然后正常结束本轮，不要等待。',
   '管理员批准后你会收到一条消息，附带已批准的命令：届时原样执行该命令一次，不要修改，并汇报结果。管理员拒绝则不会有后续消息。',
+  '管理员批准后的续跑按管理员授权执行，后续写操作会自动放行，不再重复弹出审批卡；仍需如实汇报每一步执行结果。',
 ].join('\n');

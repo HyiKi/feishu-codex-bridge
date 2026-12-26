@@ -1547,9 +1547,9 @@ export function buildGroupSettingsCard(
 
 // ── 权限管理卡（admins / 项目响应白名单）──────────────────────────────────────
 
-/** 行内显示一个成员：姓名优先，拿不到名（无 contact scope / 查询失败）则显示 open_id 尾段。 */
+/** 行内显示一个成员：姓名优先，拿不到名（无 contact scope / 查询失败）则显示完整 open_id。 */
 function memberName(names: Map<string, string>, id: string): string {
-  return names.get(id) ?? `…${id.slice(-6)}`;
+  return names.get(id) ?? id;
 }
 
 /**

@@ -18,6 +18,7 @@ const MAX_FILE_LINKS = 10;
 const MAX_ANSWER_COMPONENTS = 120;
 const MAX_LIVE_BINDINGS = 256;
 const SEND_RETRY_WINDOW_MS = 55 * 60_000;
+const MEMBER_NAME_CACHE_TTL_MS = 10 * 60_000;
 
 interface FileSnapshot {
   path: string;
@@ -168,6 +169,7 @@ export class OutboundFiles {
   private readonly busy = new Set<string>();
   private readonly tails = new Map<string, Promise<void>>();
   private readonly bindings = new Map<string, { prepared: InlineFiles; paint?: Paint }>();
+  private readonly memberNames = new Map<string, { at: number; names: Map<string, string> }>();
   private ready: Promise<void> = Promise.resolve();
 
   constructor(private readonly dir: string, private readonly interactionDelayMs = 500) {}
@@ -333,6 +335,56 @@ export class OutboundFiles {
     }
   }
 
+  /** Resolve display names only when an unauthorized click actually happens.
+   * The group member API is cached briefly so repeat denials in the same chat
+   * add no extra Feishu RTT. Any failure falls back to the generic wording. */
+  private async resolveMemberNames(channel: LarkChannel, chatId: string): Promise<Map<string, string>> {
+    if (!chatId) return new Map();
+    const cached = this.memberNames.get(chatId);
+    if (cached && Date.now() - cached.at < MEMBER_NAME_CACHE_TTL_MS) return cached.names;
+
+    const names = new Map<string, string>();
+    try {
+      const membersApi = channel.rawClient?.im?.v1?.chatMembers;
+      if (!membersApi?.get) return names;
+      let pageToken: string | undefined;
+      for (let page = 0; page < 5; page += 1) {
+        const result = await membersApi.get({
+          path: { chat_id: chatId },
+          params: {
+            member_id_type: 'open_id',
+            page_size: 100,
+            ...(pageToken ? { page_token: pageToken } : {}),
+          },
+        });
+        for (const member of result?.data?.items ?? []) {
+          if (member.member_id && member.name) names.set(member.member_id, member.name);
+        }
+        if (!result?.data?.has_more || !result.data.page_token) break;
+        pageToken = result.data.page_token;
+      }
+      if (names.size > 0) this.memberNames.set(chatId, { at: Date.now(), names });
+    } catch (err) {
+      log.warn('outbound', 'member-names-failed', { chatId, err: String(err) });
+    }
+    return names;
+  }
+
+  private async unauthorizedMessage(
+    channel: LarkChannel,
+    manifest: Manifest,
+    operatorOpenId: string | undefined,
+  ): Promise<string> {
+    const names = await this.resolveMemberNames(channel, manifest.chatId);
+    const requesterName = manifest.requesterOpenId ? names.get(manifest.requesterOpenId) : undefined;
+    const operatorName = operatorOpenId ? names.get(operatorOpenId) : undefined;
+    const actor = operatorName ? `当前账号（${safeMemberName(operatorName)}）` : '当前账号';
+    const owner = requesterName
+      ? `该文件由本任务发起人（${safeMemberName(requesterName)}）发起，仅限发起人或管理员下载。`
+      : '该文件仅限本任务发起人或管理员下载。';
+    return `${actor}无权获取此文件；${owner}`;
+  }
+
   /** The caller rechecks current project membership/binding/permissions; card
    * callback values carry only opaque IDs, never a trusted filesystem path. */
   register(dispatcher: CardDispatcher, authorize: Authorize): void {
@@ -376,12 +428,16 @@ export class OutboundFiles {
   ): Promise<void> {
     let manifest: Manifest | undefined;
     let authorized = false;
+    let unauthorized: string | undefined;
     let file: FileEntry | undefined;
     try {
       manifest = JSON.parse(await readFile(join(this.dir, `${id}.json`), 'utf8')) as Manifest;
       if (manifest.messageId !== evt.messageId || manifest.chatId !== evt.chatId) return;
       const mode = await authorize(manifest, evt.operator?.openId ?? '');
-      if (!mode) throw new Error('当前无权获取此文件，请由任务发起人或管理员操作');
+      if (!mode) {
+        unauthorized = await this.unauthorizedMessage(channel, manifest, evt.operator?.openId);
+        throw new Error(unauthorized);
+      }
       authorized = true;
       file = manifest.files[index];
       if (!file?.occurrences?.length) throw new Error('文件入口已失效，请让 agent 重新引用文件');
@@ -430,7 +486,9 @@ export class OutboundFiles {
       log.info('outbound', 'file-sent', { messageId: manifest.messageId, bytes: file.size });
     } catch (err) {
       log.fail('outbound', err, { phase: 'file-get' });
-      const message = manifest ? (authorized ? friendly(err) : '当前无权获取此文件，请由任务发起人或管理员操作') : '文件入口已失效，请让 agent 重新引用文件';
+      const message = manifest
+        ? (authorized ? friendly(err) : unauthorized ?? '当前账号无权获取此文件；该文件仅限本任务发起人或管理员下载。')
+        : '文件入口已失效，请让 agent 重新引用文件';
       if (manifest && authorized && file?.occurrences?.length && !file.messageId) {
         file.error = friendly(err);
         file.needsPaint = true;
@@ -442,4 +500,12 @@ export class OutboundFiles {
       await channel.send(evt.chatId, { markdown: `⚠️ ${message}` }, { replyTo: evt.messageId, replyInThread: manifest?.replyInThread }).catch(() => undefined);
     }
   }
+}
+
+function safeMemberName(name: string): string {
+  return name
+    .replace(/\s+/g, ' ')
+    .replace(/([\\`*_[\]{}()!#|<>])/g, '\\$1')
+    .trim()
+    .slice(0, 40);
 }

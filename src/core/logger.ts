@@ -152,13 +152,13 @@ function formatStdout(
     if (event === 'fail') return `✗ WS 错误: ${fields.err ?? ''}`;
   }
   if (phase === 'intake' && event === 'enter') {
-    const c = ctx.chatId ? ctx.chatId.slice(-6) : '-';
+    const c = ctx.chatId ?? '-';
     const sender = fields.sender ?? '-';
     const preview = fields.preview ?? '';
     return `▸ ${fields.chatType ?? '?'}/${c} ${sender}: ${preview}`;
   }
   if (phase === 'card' && event === 'final') {
-    const c = ctx.chatId ? ctx.chatId.slice(-6) : '-';
+    const c = ctx.chatId ?? '-';
     const t = fields.terminal;
     const mark = t === 'done' ? '✓' : t === 'interrupted' ? '⏹' : '✗';
     return `  ${mark} ${c} ${t}`;
@@ -166,7 +166,7 @@ function formatStdout(
 
   const ctxBits: string[] = [];
   if (ctx.traceId) ctxBits.push(`t=${ctx.traceId}`);
-  if (ctx.chatId) ctxBits.push(`c=${ctx.chatId.slice(-6)}`);
+  if (ctx.chatId) ctxBits.push(`c=${ctx.chatId}`);
   const ctxStr = ctxBits.length > 0 ? ` ${ctxBits.join(' ')}` : '';
   const summary = formatFields(fields);
   const tag = level === 'error' ? '✗' : level === 'warn' ? '⚠' : '·';

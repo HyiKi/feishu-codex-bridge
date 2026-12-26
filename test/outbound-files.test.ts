@@ -62,10 +62,24 @@ describe('click-to-get local files', () => {
   const get = vi.fn(async (_: any): Promise<any> => ({ data: { items: [{ message_id: 'om_file', message_app_link: messageLink }] } }));
   const update = vi.fn(async (_: any) => ({ code: 0 }));
   const send = vi.fn(async (..._: any[]) => ({}));
-  const channel = { rawClient: { im: { v1: { file: { create: upload }, message: { reply, get } } }, cardkit: { v1: { cardElement: { update } } } }, send } as never;
+  const chatMembers = vi.fn(async (_: any): Promise<any> => ({ data: { items: [], has_more: false } }));
+  const channel = {
+    rawClient: {
+      im: {
+        v1: {
+          file: { create: upload },
+          message: { reply, get },
+          chatMembers: { get: chatMembers },
+        },
+      },
+      cardkit: { v1: { cardElement: { update } } },
+    },
+    send,
+  } as never;
 
   beforeEach(async () => {
     vi.clearAllMocks();
+    chatMembers.mockResolvedValue({ data: { items: [], has_more: false } });
     root = await realpath(await mkdtemp(join(tmpdir(), 'bridge-files-')));
     cwd = join(root, 'project');
     dir = join(root, 'state');
@@ -206,6 +220,27 @@ describe('click-to-get local files', () => {
     await service.deliver(channel, evt, payload, async () => undefined);
     expect(upload).not.toHaveBeenCalled();
     expect(send).toHaveBeenCalledWith(evt.chatId, expect.objectContaining({ markdown: expect.stringContaining('无权') }), expect.anything());
+  });
+
+  it('names both the clicker and the file owner when another user is denied', async () => {
+    const payload = values((await prepare()).links)[0]!;
+    chatMembers.mockResolvedValue({
+      data: {
+        items: [
+          { member_id: 'ou_owner', name: '示例用户 Alice' },
+          { member_id: 'ou_other', name: '测试用户 Bob' },
+        ],
+        has_more: false,
+      },
+    });
+    await service.deliver(channel, { ...evt, operator: { openId: 'ou_other' } }, payload, async () => undefined);
+
+    expect(upload).not.toHaveBeenCalled();
+    expect(reply).not.toHaveBeenCalled();
+    expect(chatMembers).toHaveBeenCalledOnce();
+    expect(send.mock.calls.at(-1)![1].markdown).toContain('当前账号（测试用户 Bob）');
+    expect(send.mock.calls.at(-1)![1].markdown).toContain('本任务发起人（示例用户 Alice）');
+    expect(send.mock.calls.at(-1)![1].markdown).toContain('仅限发起人或管理员下载');
   });
 
   it('does not follow a symlink outside the workspace; full mode still allows an explicit outside file', async () => {

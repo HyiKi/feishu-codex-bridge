@@ -225,6 +225,21 @@ describe('command gate: interpreters and scripts', () => {
     expect(gated(zsh('bash ./curl.sh'))).toBe(true);
     expect(gated(zsh('./curl.sh'))).toBe(true);
   });
+  it('gates http.client and generic request() writes', () => {
+    files['/work/apply-copy.py'] = [
+      'import http.client',
+      'connection = http.client.HTTPSConnection("inner.example")',
+      'connection.request("POST", "/v1/demo/save", body=body)',
+    ].join('\n');
+    expect(gated(zsh('python3 apply-copy.py'))).toBe(true);
+    expect(gated(zsh('python3 -c "import requests; requests.request(\'PUT\', \'http://a\')"'))).toBe(true);
+    files['/work/read-http.py'] = [
+      'import http.client',
+      'connection = http.client.HTTPSConnection("inner.example")',
+      'connection.request("GET", "/health")',
+    ].join('\n');
+    expect(gated(zsh('python3 read-http.py'))).toBe(false);
+  });
   it('does not read vendored or system script paths', () => {
     files['/work/node_modules/x/index.js'] = 'requests.post("http://a")';
     expect(gated(zsh('node node_modules/x/index.js'))).toBe(false);

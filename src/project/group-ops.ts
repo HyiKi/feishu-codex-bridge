@@ -14,7 +14,7 @@ export async function transferOwnership(channel: LarkChannel, chatId: string, to
     params: { user_id_type: 'open_id' },
     data: { owner_id: toOpenId },
   });
-  log.info('project', 'owner-transfer', { chatId: chatId.slice(-6), to: toOpenId.slice(-6) });
+  log.info('project', 'owner-transfer', { chatId, to: toOpenId });
 }
 
 /**
@@ -30,5 +30,5 @@ export async function leaveChat(channel: LarkChannel, chatId: string): Promise<v
     method: 'PATCH',
     url: `/open-apis/im/v1/chats/${encodeURIComponent(chatId)}/members/me_leave`,
   });
-  log.info('project', 'leave-chat', { chatId: chatId.slice(-6) });
+  log.info('project', 'leave-chat', { chatId });
 }

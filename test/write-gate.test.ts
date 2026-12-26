@@ -78,15 +78,18 @@ describe('WriteGate', () => {
     expect(gate.pendingCount).toBe(0);
   });
 
-  it('does not let a bridge-generated continuation inherit the admin bypass', async () => {
+  it('auto-approves subsequent writes in an admin approval continuation', async () => {
+    await approver()(req(WRITE), signal);
+    await flush();
+    await click(WRITE_GATE_APPROVE, lastId(), 'ou_admin');
+    await flush();
     const continuationApprover = gate.approverFor(
-      () => ({ ...run, requesterOpenId: 'ou_admin', allowAdminWriteBypass: false, sessionKey: () => 'topic_1' }),
+      () => ({ ...run, requesterOpenId: 'ou_admin', sessionKey: () => 'topic_1' }),
       '/work',
     );
-    await expect(continuationApprover(req(WRITE), signal)).resolves.toBe(false);
-    await flush();
+    await expect(continuationApprover(req('curl -X POST http://b'), signal)).resolves.toBe(true);
     expect(cardCreate).toHaveBeenCalledTimes(1);
-    expect(gate.pendingCount).toBe(1);
+    expect(gate.pendingCount).toBe(0);
   });
 
   it('refuses a write immediately (no waiting) and posts one card that @s the admins', async () => {

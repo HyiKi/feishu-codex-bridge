@@ -55,7 +55,7 @@ export class CardDispatcher {
     const formValue = (evt as CardActionEvent & { raw?: { action?: { form_value?: Record<string, unknown> } } })
       .raw?.action?.form_value;
     await withTrace({ chatId: evt.chatId, msgId: evt.messageId }, async () => {
-      log.info('card', 'action', { actionId, by: evt.operator?.openId?.slice(-6) });
+      log.info('card', 'action', { actionId, by: evt.operator?.openId });
       try {
         await handler({
           channel: this.channel,

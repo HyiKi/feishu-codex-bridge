@@ -40,7 +40,7 @@ const LOGO_PNG = Buffer.from(LOGO_PNG_BASE64, 'base64');
  *      多 bot 管理；POST /api/daemon/restart 与 /api/update 经 detached helper）。
  *      restart/update/install 只投递固定 action / catalog 内置包名给内部执行器，
  *      绝不暴露「执行任意命令」「装任意 npm 包」「读任意文件」。
- *   5. 日志流只透传现有文件日志行（已是尾 6 位脱敏风格），token 绝不进日志；
+ *   5. 日志流只透传现有文件日志行，内部诊断保留完整 chat_id；token 不主动写入日志；
  *      扫码会话的 client_secret 仅一次性经内存→keystore，绝不回显/不进日志
  *      （扫码 SSE 的 done 事件白名单字段，
  *      永不含 secret）。
