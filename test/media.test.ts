@@ -1,20 +1,28 @@
 import { rmSync } from 'node:fs';
 import { readFile, writeFile } from 'node:fs/promises';
 import { dirname } from 'node:path';
-import { afterAll, describe, expect, it, vi } from 'vitest';
+import { afterAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { LarkChannel, NormalizedMessage } from '@larksuiteoapi/node-sdk';
 import { paths } from '../src/config/paths';
 import {
   cleanFileName,
   collectInboundImages,
+  collectInboundImagesWithOcr,
   collectInboundFilesWithStatus,
+  collectInboundVideoWithStatus,
+  downloadImageRefs,
   fileRefFromContent,
   imageKeysFromContent,
+  messageHasVideo,
   messageHasFiles,
   messageHasImages,
+  parseVideoContent,
   stripFileTokens,
   weaveFileManifest,
 } from '../src/bot/media';
+
+const { ocrCardImagesMock } = vi.hoisted(() => ({ ocrCardImagesMock: vi.fn() }));
+vi.mock('../src/bot/ocr', () => ({ ocrCardImages: ocrCardImagesMock }));
 
 // Keep inbound downloads inside a throwaway directory, never the real daemon state.
 vi.mock('../src/config/paths', async () => {
@@ -27,6 +35,11 @@ vi.mock('../src/config/paths', async () => {
 
 afterAll(() => {
   rmSync(dirname(paths.inboundDir), { recursive: true, force: true });
+});
+
+beforeEach(() => {
+  ocrCardImagesMock.mockReset();
+  ocrCardImagesMock.mockResolvedValue(undefined);
 });
 
 function msg(overrides: Partial<NormalizedMessage> = {}): NormalizedMessage {
@@ -226,6 +239,76 @@ describe('collectInboundFilesWithStatus', () => {
 });
 
 describe('collectInboundImages', () => {
+  it('downloads an interactive card screenshot and returns its OCR text', async () => {
+    const messageId = 'om_card_image';
+    const rawCard = JSON.stringify({
+      json_card: JSON.stringify({
+        body: { property: { elements: [{ tag: 'img', property: { imageID: '38' } }] } },
+      }),
+      json_attachment: {
+        images: {
+          '19': { origin_key: 'img_icon' },
+          '38': { origin_key: 'img_v3_card_shot' },
+        },
+      },
+    });
+    const resourceGet = vi.fn(async () => ({
+      headers: { 'content-type': 'image/png' },
+      writeFile: (file: string) => writeFile(file, 'card-image-bytes'),
+    }));
+    const channel = {
+      rawClient: {
+        im: {
+          v1: {
+            message: {
+              get: vi.fn(async () => ({ data: { items: [{ body: { content: rawCard } }] } })),
+            },
+            messageResource: { get: resourceGet },
+          },
+        },
+      },
+    } as unknown as LarkChannel;
+
+    ocrCardImagesMock.mockResolvedValue('[卡片图片 OCR]\n发票号 12345');
+    const result = await collectInboundImagesWithOcr(channel, msg({ messageId, rawContentType: 'interactive' }));
+
+    expect(result.images).toHaveLength(1);
+    expect(await readFile(result.images[0]!, 'utf8')).toBe('card-image-bytes');
+    expect(resourceGet).toHaveBeenCalledWith({
+      path: { message_id: messageId, file_key: 'img_v3_card_shot' },
+      params: { type: 'image' },
+    });
+    expect(result.ocrText).toBe('[卡片图片 OCR]\n发票号 12345');
+    expect(ocrCardImagesMock).toHaveBeenCalledWith([result.images[0]]);
+  });
+
+  it('downloads images from multiple thread messages using each source message id', async () => {
+    const resourceGet = vi.fn(async () => ({
+      headers: { 'content-type': 'image/png' },
+      writeFile: (file: string) => writeFile(file, 'image-bytes'),
+    }));
+    const channel = {
+      rawClient: {
+        im: { v1: { messageResource: { get: resourceGet } } },
+      },
+    } as unknown as LarkChannel;
+
+    const images = await downloadImageRefs(channel, [
+      { messageId: 'om_thread_a', fileKey: 'img_v3_a' },
+      { messageId: 'om_thread_b', fileKey: 'img_v3_b' },
+    ]);
+
+    expect(images).toHaveLength(2);
+    expect(resourceGet).toHaveBeenCalledWith({
+      path: { message_id: 'om_thread_a', file_key: 'img_v3_a' },
+      params: { type: 'image' },
+    });
+    expect(resourceGet).toHaveBeenCalledWith({
+      path: { message_id: 'om_thread_b', file_key: 'img_v3_b' },
+      params: { type: 'image' },
+    });
+  });
+
   it('downloads a merge-forward image using the outer merge-forward message id', async () => {
     const forwarded = msg({
       messageId: 'om_parent',
@@ -261,6 +344,97 @@ describe('collectInboundImages', () => {
     expect(await readFile(images[0]!, 'utf8')).toBe('image-bytes');
     expect(resourceGet).toHaveBeenCalledWith({
       path: { message_id: 'om_parent', file_key: 'img_v3_x' },
+      params: { type: 'image' },
+    });
+  });
+
+  it('downloads a screenshot embedded in a forwarded card with the outer message id', async () => {
+    const rawCard = JSON.stringify({
+      json_card: JSON.stringify({
+        body: { property: { elements: [{ tag: 'img', property: { imageID: '38' } }] } },
+      }),
+      json_attachment: { images: { '38': { origin_key: 'img_v3_forwarded_card' } } },
+    });
+    const forwarded = msg({
+      messageId: 'om_forward_outer',
+      rawContentType: 'merge_forward',
+      content: '<forwarded_messages>\n[interactive card]\n</forwarded_messages>',
+    });
+    const resourceGet = vi.fn(async () => ({
+      headers: { 'content-type': 'image/png' },
+      writeFile: (file: string) => writeFile(file, 'forwarded-card-image'),
+    }));
+    const channel = {
+      rawClient: {
+        im: {
+          v1: {
+            message: {
+              get: vi.fn(async () => ({
+                data: {
+                  items: [
+                    { message_id: 'om_forward_outer', msg_type: 'merge_forward' },
+                    { message_id: 'om_forward_child', msg_type: 'interactive', body: { content: rawCard } },
+                  ],
+                },
+              })),
+            },
+            messageResource: { get: resourceGet },
+          },
+        },
+      },
+    } as unknown as LarkChannel;
+
+    ocrCardImagesMock.mockResolvedValue('[卡片图片 OCR]\n箱数 2');
+    const result = await collectInboundImagesWithOcr(channel, forwarded);
+
+    expect(result.images).toHaveLength(1);
+    expect(result.ocrText).toContain('箱数 2');
+    expect(resourceGet).toHaveBeenCalledWith({
+      path: { message_id: 'om_forward_outer', file_key: 'img_v3_forwarded_card' },
+      params: { type: 'image' },
+    });
+  });
+});
+
+describe('video media', () => {
+  const videoContent = '<video key="file_v3_video" name="demo-video.mp4" duration="21s" cover_image_key="img_v3_cover"/>';
+
+  it('parses video metadata and recognizes media messages', () => {
+    const msg = { rawContentType: 'media', content: videoContent } as NormalizedMessage;
+    expect(messageHasVideo(msg)).toBe(true);
+    expect(parseVideoContent('om_video', videoContent)).toEqual({
+      messageId: 'om_video',
+      fileKey: 'file_v3_video',
+      fileName: 'demo-video.mp4',
+      coverFileKey: 'img_v3_cover',
+      duration: '21s',
+    });
+  });
+
+  it('downloads the video as a file and its cover as an image', async () => {
+    const resourceGet = vi.fn(async (input: { params: { type: string } }) => ({
+      headers: { 'content-type': input.params.type === 'image' ? 'image/jpeg' : 'video/mp4' },
+      writeFile: (file: string) => writeFile(file, input.params.type),
+    }));
+    const channel = {
+      rawClient: {
+        im: { v1: { messageResource: { get: resourceGet } } },
+      },
+    } as unknown as LarkChannel;
+    const msg = { messageId: 'om_video', rawContentType: 'media', content: videoContent } as NormalizedMessage;
+
+    const result = await collectInboundVideoWithStatus(channel, msg);
+
+    expect(result.failed).toBe(0);
+    expect(result.files).toHaveLength(1);
+    expect(result.files[0]?.name).toBe('demo-video.mp4');
+    expect(result.images).toHaveLength(1);
+    expect(resourceGet).toHaveBeenCalledWith({
+      path: { message_id: 'om_video', file_key: 'file_v3_video' },
+      params: { type: 'file' },
+    });
+    expect(resourceGet).toHaveBeenCalledWith({
+      path: { message_id: 'om_video', file_key: 'img_v3_cover' },
       params: { type: 'image' },
     });
   });

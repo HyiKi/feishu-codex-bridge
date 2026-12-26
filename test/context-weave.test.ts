@@ -3,9 +3,12 @@ import type { LarkChannel } from '@larksuiteoapi/node-sdk';
 import {
   extractCardText,
   extractMessageText,
+  enrichForwardedMessageText,
   fetchQuotedMessage,
+  fetchThreadAttachmentRefs,
   fetchThreadContext,
   sanitizeContext,
+  selectExistingSessionHistory,
   weaveQuote,
   weaveSender,
   weaveThreadHistory,
@@ -41,16 +44,17 @@ describe('extractMessageText', () => {
     const content = JSON.stringify({
       zh_cn: { title: '', content: [[{ tag: 'text', text: '看看日志' }, { tag: 'img', image_key: 'k' }]] },
     });
-    expect(extractMessageText('post', content)).toBe('看看日志[图片]');
+    expect(extractMessageText('post', content)).toBe('看看日志');
   });
 
-  it('maps non-text message types to short placeholders', () => {
-    expect(extractMessageText('image', JSON.stringify({ image_key: 'k' }))).toBe('[图片]');
-    expect(extractMessageText('file', JSON.stringify({ file_name: 'a.log' }))).toBe('[文件：a.log]');
-    expect(extractMessageText('file', JSON.stringify({}))).toBe('[文件]');
+  it('keeps attachments out of the text because they are passed as native inputs', () => {
+    expect(extractMessageText('image', JSON.stringify({ image_key: 'k' }))).toBe('');
+    expect(extractMessageText('file', JSON.stringify({ file_name: 'a.log' }))).toBe('');
+    expect(extractMessageText('file', JSON.stringify({}))).toBe('');
     expect(extractMessageText('interactive', JSON.stringify({}))).toBe('[卡片消息]');
     expect(extractMessageText('merge_forward', JSON.stringify({}))).toBe('[合并转发消息]');
     expect(extractMessageText('audio', JSON.stringify({}))).toBe('[语音]');
+    expect(extractMessageText('media', '<video key="file_v3_x" name="a.mp4"/>')).toBe('');
   });
 
   it('reads a card body (interactive) from its down-converted message.get shape', () => {
@@ -85,6 +89,32 @@ describe('extractMessageText', () => {
     expect(extractMessageText('text', 'not json')).toBe('[text 消息]');
     expect(extractMessageText('whatever', JSON.stringify({}))).toBe('[whatever 消息]');
     expect(extractMessageText(undefined, undefined)).toBe('[消息]');
+  });
+
+  it('reads the real body of a Feishu <card> markup message', () => {
+    const content = '<card title="示例礼品单汇总（2 包）">\n'
+      + '共 2 个包裹\n'
+      + '| 订单 | 礼品单 |\n| --- | --- |\n| ORD-001 | GIFT-001 |\n'
+      + '</card>';
+    const text = extractMessageText('interactive', content);
+    expect(text).toContain('共 2 个包裹');
+    expect(text).toContain('ORD-001');
+    expect(text).not.toContain('[卡片消息]');
+  });
+
+  it('reads a forwarded transcript and drops image placeholder lines', () => {
+    const content = '<forwarded_messages>\n'
+      + '[2024-01-01T10:00:00+08:00] 示例成员:\n'
+      + '    [Image: img_v3_0217r_x]\n'
+      + '[2024-01-01T10:01:00+08:00] 示例成员:\n'
+      + '    箱数：2\n'
+      + '    重量：12.5\n'
+      + '</forwarded_messages>';
+    const text = extractMessageText('merge_forward', content);
+    expect(text).toContain('箱数：2');
+    expect(text).toContain('重量：12.5');
+    expect(text).not.toContain('[Image:');
+    expect(text).not.toBe('[合并转发消息]');
   });
 });
 
@@ -146,8 +176,42 @@ describe('sanitizeContext (sanitization boundary)', () => {
 });
 
 function cm(overrides: Partial<ContextMessage> = {}): ContextMessage {
-  return { messageId: 'om_1', senderName: '张三', text: 'hi', fromUser: true, createTime: 1000, ...overrides };
+  return {
+    messageId: 'om_1',
+    senderName: '张三',
+    text: 'hi',
+    fromUser: true,
+    createTime: 1000,
+    images: [],
+    files: [],
+    ...overrides,
+  };
 }
+
+describe('selectExistingSessionHistory', () => {
+  it('keeps new messages after the watermark and only the latest structured replay', () => {
+    const history = [
+      cm({ messageId: 's1', createTime: 1000, hasStructuredContent: true }),
+      cm({ messageId: 's2', createTime: 2000, hasStructuredContent: true }),
+      cm({ messageId: 's3', createTime: 3000, hasStructuredContent: true }),
+      cm({ messageId: 's4', createTime: 4000, hasStructuredContent: true }),
+      cm({ messageId: 's5', createTime: 5000, hasStructuredContent: true }),
+      cm({ messageId: 'm6', createTime: 6000 }),
+      cm({ messageId: 'm7', createTime: 7000 }),
+      cm({ messageId: 's8', createTime: 8000, hasStructuredContent: true }),
+    ];
+    const selected = selectExistingSessionHistory(history, 5500, 2);
+    expect(selected.map((m) => m.messageId)).toEqual(['s4', 's5', 'm6', 'm7', 's8']);
+  });
+
+  it('returns the full history when no watermark exists yet', () => {
+    const history = [
+      cm({ messageId: 'a', createTime: 1000, hasStructuredContent: true }),
+      cm({ messageId: 'b', createTime: 2000 }),
+    ];
+    expect(selectExistingSessionHistory(history, undefined, 1).map((m) => m.messageId)).toEqual(['a', 'b']);
+  });
+});
 
 describe('weaveQuote', () => {
   it('prepends a fenced quote block before the user text', () => {
@@ -203,6 +267,24 @@ describe('weaveThreadHistory', () => {
   it('returns text unchanged when there are no messages', () => {
     expect(weaveThreadHistory('原文', [])).toBe('原文');
   });
+
+  it('refers to real attached images instead of emitting a [图片] placeholder', () => {
+    const out = weaveThreadHistory('？', [
+      cm({
+        text: '',
+        images: [{ messageId: 'om_1', fileKey: 'img_1' }],
+        files: [{ messageId: 'om_1', fileKey: 'file_1', fileName: 'a.pdf' }],
+      }),
+    ]);
+    expect(out).not.toContain('[图片]');
+    expect(out).toContain('1 张图片、1 个文件已附到本轮输入');
+  });
+
+  it('keeps structured card/forward content beyond the normal 280-char line cap', () => {
+    const card = `示例礼品单汇总 ${'x'.repeat(1_000)} 最后一行包裹 PKG-003`;
+    const out = weaveThreadHistory('？', [cm({ text: card, hasStructuredContent: true })]);
+    expect(out).toContain('最后一行包裹 PKG-003');
+  });
 });
 
 // ── fetch + filter (the bug-prone wiring) ────────────────────────────────
@@ -247,7 +329,103 @@ describe('fetchQuotedMessage', () => {
   });
 });
 
+describe('enrichForwardedMessageText', () => {
+  it('replaces forwarded card placeholders with the card body from the outer message', async () => {
+    const card = {
+      header: { property: { content: 'Demo Bot' } },
+      body: { property: { elements: [{ property: { content: '已完成' } }] } },
+    };
+    const channel = {
+      rawClient: {
+        im: {
+          v1: {
+            message: {
+              get: async (payload: { params?: { card_msg_content_type?: string } }) => ({
+                data: {
+                  items: [
+                    { message_id: 'om_parent', msg_type: 'merge_forward', body: { content: 'Merged and Forwarded Message' } },
+                    {
+                      message_id: 'om_card',
+                      msg_type: 'interactive',
+                      body: { content: JSON.stringify({ json_card: JSON.stringify(card) }) },
+                    },
+                  ],
+                },
+              }),
+              list: async () => ({ data: { items: [] } }),
+            },
+          },
+        },
+      },
+    } as unknown as LarkChannel;
+    const content = '<forwarded_messages>\n'
+      + 'Demo Bot:\n'
+      + '    [interactive card]\n'
+      + 'Demo User:\n'
+      + '    请读取示例文件\n'
+      + '</forwarded_messages>';
+
+    const enriched = await enrichForwardedMessageText(channel, 'om_parent', content);
+    expect(enriched).toContain('[转发卡片 1]');
+    expect(enriched).toContain('Demo Bot');
+    expect(enriched).toContain('已完成');
+    expect(enriched).toContain('请读取示例文件');
+    expect(enriched).not.toContain('[interactive card]');
+  });
+});
+
 describe('fetchThreadContext', () => {
+  it('collects image and file references from thread messages without placeholders', async () => {
+    const items = [
+      {
+        message_id: 'om_img',
+        msg_type: 'post',
+        create_time: '2000',
+        sender: { id: 'ou_u', sender_type: 'user', sender_name: 'U' },
+        body: {
+          content: JSON.stringify({
+            content: [[{ tag: 'text', text: '看图' }, { tag: 'img', image_key: 'img_1' }]],
+          }),
+        },
+      },
+      {
+        message_id: 'om_file',
+        msg_type: 'file',
+        create_time: '1000',
+        sender: { id: 'ou_u', sender_type: 'user', sender_name: 'U' },
+        body: { content: JSON.stringify({ file_key: 'file_1', file_name: 'a.pdf' }) },
+      },
+    ];
+    const out = await fetchThreadContext(fakeChannel(items), 'omt_x');
+
+    const image = out.find((m) => m.messageId === 'om_img');
+    const file = out.find((m) => m.messageId === 'om_file');
+    expect(image?.text).toBe('看图');
+    expect(image?.images).toEqual([{ messageId: 'om_img', fileKey: 'img_1' }]);
+    expect(file?.text).toBe('');
+    expect(file?.files).toEqual([{ messageId: 'om_file', fileKey: 'file_1', fileName: 'a.pdf' }]);
+    expect(JSON.stringify(out)).not.toContain('[图片]');
+    expect(JSON.stringify(out)).not.toContain('[文件');
+  });
+
+  it('collects a video file and its cover image from a thread media message', async () => {
+    const items = [
+      {
+        message_id: 'om_video',
+        msg_type: 'media',
+        create_time: '2000',
+        sender: { id: 'ou_u', sender_type: 'user', sender_name: 'U' },
+        body: {
+          content: '<video key="file_v3_video" name="demo-video.mp4" duration="21s" cover_image_key="img_v3_cover"/>',
+        },
+      },
+    ];
+    const out = await fetchThreadContext(fakeChannel(items), 'omt_x');
+    expect(out[0]?.text).toBe('');
+    expect(out[0]?.files).toEqual([{ messageId: 'om_video', fileKey: 'file_v3_video', fileName: 'demo-video.mp4' }]);
+    expect(out[0]?.images).toEqual([{ messageId: 'om_video', fileKey: 'img_v3_cover' }]);
+  });
+
   const items = [
     // newest-first (ByCreateTimeDesc), as the API returns
     { message_id: 'om_trigger', msg_type: 'text', create_time: '5000', sender: { id: 'ou_a', sender_type: 'user', sender_name: 'A' }, body: { content: JSON.stringify({ text: '@bot 看看' }) } },
@@ -286,6 +464,139 @@ describe('fetchThreadContext', () => {
     }));
     const out = await fetchThreadContext(fakeChannel(many), 'omt_x', { limit: 3 });
     expect(out.map((m) => m.text)).toEqual(['m7', 'm8', 'm9']);
+  });
+});
+
+describe('fetchThreadAttachmentRefs', () => {
+  it('walks every thread page and includes ignored user messages', async () => {
+    const pages = [
+      {
+        items: [
+          {
+            message_id: 'om_trigger',
+            msg_type: 'text',
+            create_time: '3000',
+            sender: { id: 'ou_u', sender_type: 'user', sender_name: 'U' },
+            body: { content: JSON.stringify({ text: '？' }) },
+          },
+          {
+            message_id: 'om_image',
+            msg_type: 'post',
+            create_time: '2000',
+            sender: { id: 'ou_u', sender_type: 'user', sender_name: 'U' },
+            body: {
+              content: JSON.stringify({
+                content: [[
+                  { tag: 'text', text: '@测试同事 @示例用户 Alice 看看这张图' },
+                  { tag: 'img', image_key: 'img_v3_thread' },
+                ]],
+              }),
+            },
+          },
+        ],
+        has_more: true,
+        page_token: 'page-2',
+      },
+      {
+        items: [
+          {
+            message_id: 'om_file',
+            msg_type: 'file',
+            create_time: '1000',
+            sender: { id: 'ou_u', sender_type: 'user', sender_name: 'U' },
+            body: { content: JSON.stringify({ file_key: 'file_v3_thread', file_name: 'return.pdf' }) },
+          },
+          {
+            message_id: 'om_bot',
+            msg_type: 'image',
+            create_time: '500',
+            sender: { id: 'cli_bot', sender_type: 'app', sender_name: '示例机器人' },
+            body: { content: JSON.stringify({ image_key: 'img_bot' }) },
+          },
+        ],
+        has_more: false,
+      },
+    ];
+    const calls: unknown[] = [];
+    const channel = {
+      rawClient: {
+        im: {
+          v1: {
+            message: {
+              list: async (payload: { params: unknown }) => {
+                calls.push(payload.params);
+                return { data: pages[calls.length - 1] };
+              },
+            },
+          },
+        },
+      },
+    } as unknown as LarkChannel;
+
+    const refs = await fetchThreadAttachmentRefs(channel, 'omt_x', { excludeMessageId: 'om_trigger' });
+
+    expect(calls).toHaveLength(2);
+    expect(calls[1]).toMatchObject({ page_token: 'page-2' });
+    expect(refs.images).toEqual([{ messageId: 'om_image', fileKey: 'img_v3_thread' }]);
+    expect(refs.files).toEqual([{ messageId: 'om_file', fileKey: 'file_v3_thread', fileName: 'return.pdf' }]);
+  });
+
+  it('stops at the watermark and only returns newer attachments for an existing session', async () => {
+    const pages = [
+      {
+        items: [
+          {
+            message_id: 'om_new',
+            msg_type: 'image',
+            create_time: '3000',
+            sender: { id: 'ou_u', sender_type: 'user', sender_name: 'U' },
+            body: { content: JSON.stringify({ image_key: 'img_new' }) },
+          },
+          {
+            message_id: 'om_old',
+            msg_type: 'file',
+            create_time: '1500',
+            sender: { id: 'ou_u', sender_type: 'user', sender_name: 'U' },
+            body: { content: JSON.stringify({ file_key: 'file_old', file_name: 'old.pdf' }) },
+          },
+        ],
+        has_more: true,
+        page_token: 'page-2',
+      },
+      {
+        items: [
+          {
+            message_id: 'om_older',
+            msg_type: 'image',
+            create_time: '1000',
+            sender: { id: 'ou_u', sender_type: 'user', sender_name: 'U' },
+            body: { content: JSON.stringify({ image_key: 'img_older' }) },
+          },
+        ],
+        has_more: false,
+      },
+    ];
+    const calls: unknown[] = [];
+    const channel = {
+      rawClient: {
+        im: {
+          v1: {
+            message: {
+              list: async (payload: { params: unknown }) => {
+                calls.push(payload.params);
+                return { data: pages[calls.length - 1] };
+              },
+            },
+          },
+        },
+      },
+    } as unknown as LarkChannel;
+
+    const refs = await fetchThreadAttachmentRefs(channel, 'omt_x', { sinceTime: 2000 });
+
+    expect(calls).toHaveLength(1);
+    expect(refs.images).toEqual([{ messageId: 'om_new', fileKey: 'img_new' }]);
+    expect(refs.files).toEqual([]);
   });
 });
 

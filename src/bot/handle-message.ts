@@ -225,20 +225,30 @@ import { handleDmConsole } from './dm-console';
 import { fetchInteractiveCardText, isDegradedCardContent } from './card-content';
 import {
   collectInboundFilesWithStatus,
-  collectInboundImages,
+  collectInboundImagesWithOcr,
+  collectInboundVideoWithStatus,
+  downloadFileRefs,
+  downloadImageRefsWithOcr,
   messageHasFiles,
   messageHasImages,
+  messageHasVideo,
   stripFileTokens,
+  stripVideoTokens,
   weaveFileManifest,
+  type InboundImageContext,
 } from './media';
+import { weaveCardOcr } from './ocr';
 import {
+  enrichForwardedMessageText,
+  fetchThreadAttachmentRefs,
   fetchQuotedMessage,
   fetchThreadContext,
-  filterHistorySince,
+  selectExistingSessionHistory,
   weaveQuote,
   weaveSender,
   weaveThreadHistory,
   type ContextMessage,
+  type ThreadAttachmentRefs,
 } from './context-weave';
 import {
   addCommentReaction,
@@ -654,6 +664,12 @@ export function cardIdFromMessageContent(content: string): string | undefined {
  * 记录保留，下一条消息经 resolveThread 的 resume 自愈。实测大会话冷恢复要
  * 30–80s（rollout 数 MB 起），所以放宽到 2 小时，让连续对话尽量命中热会话。 */
 const SESSION_REAP_IDLE_MS = 2 * 60 * 60_000;
+const MAX_THREAD_IMAGES = 50;
+const MAX_THREAD_FILES = 20;
+/** Older cards/forwards are replayed only to heal pre-upgrade placeholders;
+ * cap that replay so an existing thread does not repeat its entire structured
+ * history on every turn. New messages still enter through the watermark delta. */
+const MAX_STRUCTURED_REPLAY = 4;
 /** 无论空闲多久都保留的最近活跃会话数（热会话兜底）。 */
 const SESSION_REAP_KEEP_RECENT = 2;
 /** reaper 清扫周期。 */
@@ -1038,6 +1054,17 @@ export function createOrchestrator(
         msg.content = full;
       }
     }
+    if (msg.rawContentType === 'merge_forward' || msg.rawContentType === 'forward') {
+      const full = await enrichForwardedMessageText(channel, msg.messageId, msg.content);
+      if (full) {
+        log.info('intake', 'forwarded-card-content-enriched', {
+          msgId: msg.messageId,
+          before: msg.content.length,
+          after: full.length,
+        });
+        msg.content = full;
+      }
+    }
 
     const text = msg.content.trim();
     const cmd = parseCommand(text);
@@ -1370,6 +1397,7 @@ export function createOrchestrator(
   async function ingestContextImpl(msg: NormalizedMessage, text: string): Promise<IngestedContext> {
     const ingested = msg.rawContentType === 'audio' ? await ingestVoice(channel, msg, voice) : { text };
     let body = ingested.text;
+    let extraImages = ingested.images ?? [];
     if (messageHasFiles(msg)) {
       const { files, failed } = await collectInboundFilesWithStatus(channel, msg);
       body = weaveFileManifest(text, files);
@@ -1383,6 +1411,17 @@ export function createOrchestrator(
         body = body.trim() ? `${body}\n\n${notice}` : notice;
       }
     }
+    if (messageHasVideo(msg)) {
+      const video = await collectInboundVideoWithStatus(channel, msg);
+      body = weaveFileManifest(stripVideoTokens(text), video.files);
+      extraImages = [...extraImages, ...video.images];
+      if (video.failed > 0) {
+        const notice =
+          '[桥接未能下载这个视频文件（可能超过 50MB、被飞书拒绝或资源权限不足）。' +
+          '已尽量附上视频封面；请明确告诉用户视频本体没有被读取，不要猜测视频内容。]';
+        body = body.trim() ? `${body}\n\n${notice}` : notice;
+      }
+    }
     if (msg.replyToMessageId) {
       const quoted = await fetchQuotedMessage(channel, msg.replyToMessageId);
       body = weaveQuote(body, quoted);
@@ -1391,7 +1430,7 @@ export function createOrchestrator(
     // codex can match the roster (approve-gate) and @ them back. Covers both the
     // first-turn (startReservedRun) and mid-turn (handleTurn) paths.
     body = weaveSender(body, msg);
-    return { ...ingested, text: body };
+    return { ...ingested, text: body, ...(extraImages.length ? { images: extraImages } : {}) };
   }
 
   /**
@@ -1431,10 +1470,12 @@ export function createOrchestrator(
       // carry them. Awaited here — the session is already held by a running
       // turn, so there's no reservation race to protect; gated on
       // messageHasImages so the common text path stays await-free and fast.
-      const [images, woven] = await Promise.all([
-        messageHasImages(msg) ? collectInboundImages(channel, msg) : Promise.resolve(undefined),
+      const [imageContext, woven] = await Promise.all([
+        messageHasImages(msg) ? collectInboundImagesWithOcr(channel, msg) : Promise.resolve(undefined),
         ingestContext(msg, text),
       ]);
+      const images = imageContext?.images;
+      if (imageContext?.ocrText) woven.text = weaveCardOcr(woven.text, imageContext.ocrText);
       if (existing.intakeCancelled) {
         await channel.send(msg.chatId, { markdown: '本条消息处理期间会话已停止，请重发。' }, { replyTo: msg.messageId, replyInThread: !flat }).catch(() => undefined);
         return;
@@ -1471,7 +1512,8 @@ export function createOrchestrator(
         const voiceReply = cur.voiceReply?.run === cur.run ? cur.voiceReply : undefined;
         const steerReply = cur.steerReply?.run === cur.run ? cur.steerReply : undefined;
         try {
-          await steerWithDeadline(cur.thread, { text: woven.text, images }, tid);
+          const steerImages = [...(images ?? []), ...(woven.images ?? [])];
+          await steerWithDeadline(cur.thread, { text: woven.text, ...(steerImages.length ? { images: steerImages } : {}) }, tid);
           const split = steerReply?.accept(msg.messageId, woven.voice);
           if (!split && woven.voice) voiceReply?.add(woven.voice);
           log.info('intake', 'steer', { tid, images: images?.length ?? 0 });
@@ -1587,10 +1629,10 @@ export function createOrchestrator(
         // 返回空），永不拖死其他路。
         // Images preloaded by handleTurn's fall-through, else fetch them now
         // (inside the detached run, after the synchronous reservation).
-        const imagesP = preloadedImages
-          ? Promise.resolve(preloadedImages)
+        const imagesP: Promise<InboundImageContext | undefined> = preloadedImages
+          ? Promise.resolve({ images: preloadedImages })
           : messageHasImages(msg)
-            ? collectInboundImages(channel, msg)
+            ? collectInboundImagesWithOcr(channel, msg)
             : Promise.resolve(undefined);
         // File attachments / quoted message woven into the prompt. Skipped when
         // preIngested (handleTurn already wove them into `text`).
@@ -1604,31 +1646,38 @@ export function createOrchestrator(
           tResolveDone = Date.now();
           return r;
         });
-        // For an already-resumed session the high-water mark (lastSeenAt) tells us
-        // which thread messages codex hasn't seen — a pure local read, NOT
-        // dependent on resolveThread's outcome, so it rides the same Promise.all.
         const priorP = getSession(sessionKey);
-        // 话题上文投机拉取：sinceTime 只是单页拉取后的本地 filter（API 调用对任何
-        // sinceTime 完全相同），所以不必等 resolveThread 的 codexEmpty —— 先按
-        // 全量拉回来，汇合后用 filterHistorySince 收敛成与串行版逐字节一致的
-        // 增量。唯一不投机的情况：有记录但无水位（resume 上来的旧会话，codex
-        // 已带历史，串行版只在 recreated 罕见路径才拉）—— 留到汇合后补拉。
         const topicId = goal ? undefined : msg.threadId;
         const historyP: Promise<ContextMessage[]> = topicId
-          ? priorP.then((p) =>
-              p && p.lastSeenAt === undefined
-                ? []
-                : fetchThreadContext(channel, topicId, { excludeMessageId: msg.messageId }),
-            )
+          ? fetchThreadContext(channel, topicId, { excludeMessageId: msg.messageId })
           : Promise.resolve([]);
-        const [images, ingested, { thread: resolved, recreated }, prior, specHistory] = await Promise.all([
+        // Read the local watermark before pulling thread attachments so an
+        // existing session only re-attaches NEW images/files. Fresh sessions
+        // and resume-recreated threads still get the full topic attachment set.
+        const prior = await priorP;
+        const attachmentP: Promise<ThreadAttachmentRefs> = topicId
+          ? fetchThreadAttachmentRefs(channel, topicId, {
+            excludeMessageId: msg.messageId,
+            ...(prior?.lastSeenAt ? { sinceTime: prior.lastSeenAt } : {}),
+          })
+          : Promise.resolve({ images: [], files: [] });
+        const [currentImages, ingested, { thread: resolved, recreated }, specHistory, initialAttachments] = await Promise.all([
           imagesP,
           ingestP,
           resolveP,
-          priorP,
           historyP,
+          attachmentP,
         ]);
+        let threadAttachments = initialAttachments;
+        if (recreated && topicId && prior?.lastSeenAt) {
+          // A failed resume created an empty host thread; re-read the full topic
+          // attachments for it instead of the existing-session watermark delta.
+          threadAttachments = await fetchThreadAttachmentRefs(channel, topicId, {
+            excludeMessageId: msg.messageId,
+          });
+        }
         let firstText = ingested.text;
+        if (currentImages?.ocrText) firstText = weaveCardOcr(firstText, currentImages.ocrText);
         let thread = resolved;
         let titleJobKey: string | undefined;
         const neverSeen = !thread;
@@ -1715,23 +1764,44 @@ export function createOrchestrator(
           }
         }
         // 话题上文：在话题里 @bot 时，把 bot 还没喂给 codex 的人对人消息补进开场。
-        // codexEmpty（新会话 / resume 失败重建）→ 用最近 N 条全量（即投机结果）；
-        // 已有会话 → 用 filterHistorySince 把投机全量收敛成水位之后的增量（没有
-        // 水位说明是 resume 上来的旧会话，codex 已带历史，跳过以免重复喂）。
+        // 已有会话只喂水位后的新消息，并保留少量最近的结构化消息用于修复旧版
+        // 本遗留的占位符，避免每轮重复注入整段历史。新会话或 resume 重建则
+        // 直接使用全量话题。
         // Goals skip the topic-history weave (topicId=undefined above): the
         // objective must stay self-contained (and under codex's ~4000-char goal
         // limit), and a resumed thread already carries codex's own history —
         // weaving chat transcript into a goal would pollute it and risk a
         // rejected thread/goal/set.
-        if (topicId && (codexEmpty || prior?.lastSeenAt !== undefined)) {
-          const history = codexEmpty
-            ? prior && prior.lastSeenAt === undefined
-              ? // 投机被跳过的唯一组合（有记录无水位）撞上 recreated 罕见路径：补拉全量
-                await fetchThreadContext(channel, topicId, { excludeMessageId: msg.messageId })
-              : specHistory
-            : filterHistorySince(specHistory, prior?.lastSeenAt ?? 0);
+        if (topicId) {
+          let history: ContextMessage[];
+          if (codexEmpty) {
+            history = specHistory;
+          } else if (prior?.lastSeenAt === undefined) {
+            history = specHistory;
+          } else {
+            history = selectExistingSessionHistory(specHistory, prior.lastSeenAt, MAX_STRUCTURED_REPLAY);
+          }
           firstText = weaveThreadHistory(firstText, history);
         }
+        const threadImageRefs = threadAttachments.images;
+        const threadFileRefs = threadAttachments.files;
+        const [threadImageContext, threadFiles] = await Promise.all([
+          downloadImageRefsWithOcr(channel, threadImageRefs, MAX_THREAD_IMAGES),
+          downloadFileRefs(channel, threadFileRefs, threadFileRefs.length, MAX_THREAD_FILES),
+        ]);
+        if (threadImageContext.ocrText) {
+          firstText = weaveCardOcr(firstText, threadImageContext.ocrText);
+        }
+        if (threadFiles.files.length > 0) {
+          firstText = weaveFileManifest(firstText, threadFiles.files);
+        }
+        if (threadFiles.failed > 0) {
+          const notice =
+            `[话题历史中有 ${String(threadFiles.failed)} 个附件未能下载。` +
+            '请明确告诉用户这些历史附件没有被读取，并请其重新发送，不要猜测附件内容。]';
+          firstText = firstText.trim() ? `${firstText}\n\n${notice}` : notice;
+        }
+        const images = [...(currentImages?.images ?? []), ...(ingested.images ?? []), ...threadImageContext.images];
         // Advance the high-water mark so the NEXT turn only catches up新消息.
         // (a brand-new session already wrote it in the upsert above.)
         if (!neverSeen) void patchSession(sessionKey, { lastSeenAt: msg.createTime }).catch(() => undefined);
@@ -1917,7 +1987,7 @@ export function createOrchestrator(
       })();
       // Download any attached/forwarded images so the opening turn can see them,
       // and any file attachments (their paths get woven into the prompt text).
-      const imagesP = messageHasImages(msg) ? collectInboundImages(channel, msg) : Promise.resolve(undefined);
+      const imagesP = messageHasImages(msg) ? collectInboundImagesWithOcr(channel, msg) : Promise.resolve(undefined);
       const ingestP = ingestContext(msg, text);
       let thread: AgentThread;
       let model: string;
@@ -1926,10 +1996,10 @@ export function createOrchestrator(
       let firstText: string;
       let voiceReply: VoiceReply | undefined;
       try {
-        const [started, imgs, ingested] = await Promise.all([threadP, imagesP, ingestP]);
+        const [started, imageContext, ingested] = await Promise.all([threadP, imagesP, ingestP]);
         ({ thread, model, effort } = started);
-        images = imgs;
-        firstText = ingested.text || '你好，我们开始吧。';
+        images = imageContext?.images;
+        firstText = weaveCardOcr(ingested.text, imageContext?.ocrText) || '你好，我们开始吧。';
         voiceReply = ingested.voice;
       } catch (err) {
         reaction?.done();

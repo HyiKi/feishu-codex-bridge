@@ -3,6 +3,11 @@ import { join } from 'node:path';
 import type { LarkChannel, NormalizedMessage } from '@larksuiteoapi/node-sdk';
 import { paths } from '../config/paths';
 import { log } from '../core/logger';
+import {
+  fetchInteractiveCardImageKeys,
+  parseRawCardImageKeys,
+} from './card-content';
+import { ocrCardImages } from './ocr';
 
 /**
  * Inbound image handling: download the images a user sends to (or forwards to)
@@ -34,12 +39,14 @@ const MAX_IMAGES = 9;
  * so an hour is generous. Pruned lazily on the next download. */
 const MEDIA_TTL_MS = 60 * 60_000;
 
-interface ImageRef {
+export interface ImageRef {
   /** Resource download container: `msg.messageId` for a plain image AND for
    * every image found inside a merged forward. */
   messageId: string;
   /** Feishu image_key (img_v3_…). */
   fileKey: string;
+  /** Card screenshots get OCR text in addition to the native image. */
+  origin?: 'message' | 'card';
 }
 
 const EXT_BY_CONTENT_TYPE: Record<string, string> = {
@@ -58,6 +65,9 @@ const EXT_BY_CONTENT_TYPE: Record<string, string> = {
  * Lets the hot path skip the async resource walk entirely. */
 export function messageHasImages(msg: NormalizedMessage): boolean {
   if ((msg.resources ?? []).some((r) => r.type === 'image')) return true;
+  // A card can carry its body entirely as screenshots; those keys only exist in
+  // the raw_card_content payload and are not listed in `msg.resources`.
+  if (msg.rawContentType === 'interactive') return true;
   // merge_forward never lists resources; its sub-messages may still hold images.
   return msg.rawContentType === 'merge_forward';
 }
@@ -69,14 +79,47 @@ export function messageHasImages(msg: NormalizedMessage): boolean {
  * must not break the turn.
  */
 export async function collectInboundImages(channel: LarkChannel, msg: NormalizedMessage): Promise<string[]> {
+  return (await collectInboundImagesWithOcr(channel, msg)).images;
+}
+
+export interface InboundImageContext {
+  images: string[];
+  /** OCR text from card screenshots only. Ordinary chat images are passed to the
+   * multimodal agent unchanged to keep latency low. */
+  ocrText?: string;
+}
+
+/** Download this message's images and OCR card screenshots. Other image sources
+ * (ordinary uploads, video covers) stay on the fast path. */
+export async function collectInboundImagesWithOcr(
+  channel: LarkChannel,
+  msg: NormalizedMessage,
+): Promise<InboundImageContext> {
   let refs: ImageRef[];
   try {
     refs = await gatherRefs(channel, msg);
   } catch (err) {
     log.warn('intake', 'image-gather-failed', { err: String(err) });
-    return [];
+    return { images: [] };
   }
-  if (refs.length === 0) return [];
+  return downloadImageRefsWithOcr(channel, refs);
+}
+
+export async function downloadImageRefs(
+  channel: LarkChannel,
+  refs: readonly ImageRef[],
+  limit = MAX_IMAGES,
+): Promise<string[]> {
+  return (await downloadImageRefsWithOcr(channel, refs, limit)).images;
+}
+
+export async function downloadImageRefsWithOcr(
+  channel: LarkChannel,
+  refs: readonly ImageRef[],
+  limit = MAX_IMAGES,
+): Promise<InboundImageContext> {
+  const unique = [...new Map(refs.map((ref) => [ref.fileKey, ref])).values()];
+  if (unique.length === 0) return { images: [] };
 
   await pruneOldMedia(paths.mediaDir);
   try {
@@ -86,13 +129,18 @@ export async function collectInboundImages(channel: LarkChannel, msg: Normalized
   }
 
   const out: string[] = [];
+  const cardImages: string[] = [];
   let index = 0;
-  for (const ref of refs.slice(0, MAX_IMAGES)) {
+  for (const ref of unique.slice(0, limit)) {
     const path = await downloadOne(channel, ref, index++);
-    if (path) out.push(path);
+    if (!path) continue;
+    out.push(path);
+    if (ref.origin === 'card') cardImages.push(path);
   }
-  log.info('intake', 'images', { found: refs.length, downloaded: out.length });
-  return out;
+  log.info('intake', 'images', { found: unique.length, downloaded: out.length });
+  const ocrText = await ocrCardImages(cardImages);
+  if (ocrText) log.info('intake', 'card-ocr', { images: cardImages.length, chars: ocrText.length });
+  return { images: out, ...(ocrText ? { ocrText } : {}) };
 }
 
 /** Collect (messageId, fileKey) pairs for every image: direct resources first,
@@ -100,22 +148,34 @@ export async function collectInboundImages(channel: LarkChannel, msg: Normalized
 async function gatherRefs(channel: LarkChannel, msg: NormalizedMessage): Promise<ImageRef[]> {
   const refs: ImageRef[] = [];
   const seen = new Set<string>();
-  const add = (messageId: string, fileKey: string | undefined): void => {
+  const add = (messageId: string, fileKey: string | undefined, origin?: ImageRef['origin']): void => {
     if (!fileKey || seen.has(fileKey)) return;
     seen.add(fileKey);
-    refs.push({ messageId, fileKey });
+    refs.push({ messageId, fileKey, ...(origin ? { origin } : {}) });
   };
 
   for (const r of msg.resources ?? []) {
     if (r.type === 'image') add(msg.messageId, r.fileKey);
   }
 
+  if (msg.rawContentType === 'interactive') {
+    for (const key of await fetchInteractiveCardImageKeys(channel, msg.messageId)) {
+      add(msg.messageId, key, 'card');
+    }
+  }
+
   if (msg.rawContentType === 'merge_forward') {
     // `im.v1.message.get` on a merge_forward returns a FLAT list: the parent
     // first, then every descendant (the same shape the SDK's converter walks).
-    const items = await fetchSubMessages(channel, msg.messageId);
+    const items = await fetchSubMessages(channel, msg.messageId, { rawCardContent: true });
     for (const sub of items) {
       if (!sub.message_id || sub.message_id === msg.messageId) continue;
+      if (sub.msg_type === 'interactive') {
+        for (const key of parseRawCardImageKeys(sub.body?.content)) {
+          add(msg.messageId, key, 'card');
+        }
+        continue;
+      }
       for (const key of imageKeysFromContent(sub.msg_type, sub.body?.content)) {
         // Feishu's resource endpoint needs the outer merge_forward message id,
         // not the child message id that owns the image_key.
@@ -127,15 +187,24 @@ async function gatherRefs(channel: LarkChannel, msg: NormalizedMessage): Promise
   return refs;
 }
 
-interface SubMessageItem {
+export interface SubMessageItem {
   message_id?: string;
   msg_type?: string;
   body?: { content?: string };
 }
 
-async function fetchSubMessages(channel: LarkChannel, messageId: string): Promise<SubMessageItem[]> {
+export async function fetchSubMessages(
+  channel: LarkChannel,
+  messageId: string,
+  opts: { rawCardContent?: boolean } = {},
+): Promise<SubMessageItem[]> {
   try {
-    const res = await channel.rawClient.im.v1.message.get({ path: { message_id: messageId } });
+    const res = await channel.rawClient.im.v1.message.get({
+      path: { message_id: messageId },
+      ...(opts.rawCardContent
+        ? { params: { card_msg_content_type: 'raw_card_content' } }
+        : {}),
+    });
     return (res.data as { items?: SubMessageItem[] } | undefined)?.items ?? [];
   } catch (err) {
     log.warn('intake', 'submessages-failed', { messageId, err: String(err) });
@@ -266,6 +335,14 @@ export interface InboundFile {
   name: string;
 }
 
+export interface VideoRef {
+  messageId: string;
+  fileKey: string;
+  fileName: string;
+  coverFileKey?: string;
+  duration?: string;
+}
+
 export interface FileRef {
   messageId: string;
   fileKey: string;
@@ -289,6 +366,55 @@ function countFileTokens(content: string): number {
 export function messageHasFiles(msg: NormalizedMessage): boolean {
   if ((msg.resources ?? []).some((r) => r.type === 'file')) return true;
   return msg.rawContentType === 'merge_forward' && FILE_TOKEN_RE.test(msg.content);
+}
+
+/** Video messages arrive as `media` with a `<video …/>` body. The video itself
+ * is a file resource; the cover is an image resource. */
+export function messageHasVideo(msg: NormalizedMessage): boolean {
+  return (msg.rawContentType === 'media' || msg.rawContentType === 'video')
+    && /<video\b/iu.test(msg.content);
+}
+
+export function parseVideoContent(messageId: string, content: string | undefined): VideoRef | undefined {
+  if (!content) return undefined;
+  const attrs = /<video\b([^>]*)\/?>/iu.exec(content)?.[1];
+  if (!attrs) return undefined;
+  const values = new Map<string, string>();
+  for (const match of attrs.matchAll(/([A-Za-z0-9_-]+)="([^"]*)"/gu)) {
+    values.set(match[1]!, match[2]!);
+  }
+  const fileKey = values.get('key');
+  if (!fileKey) return undefined;
+  return {
+    messageId,
+    fileKey,
+    fileName: cleanFileName(values.get('name')) || 'video.mp4',
+    coverFileKey: values.get('cover_image_key') || undefined,
+    duration: values.get('duration') || undefined,
+  };
+}
+
+export interface InboundVideoStatus {
+  files: InboundFile[];
+  images: string[];
+  failed: number;
+}
+
+/** Download a video and its cover. The cover is passed as an image so the agent
+ * has a guaranteed visual frame even when it cannot decode the video itself. */
+export async function collectInboundVideoWithStatus(
+  channel: LarkChannel,
+  msg: NormalizedMessage,
+): Promise<InboundVideoStatus> {
+  const video = parseVideoContent(msg.messageId, msg.content);
+  if (!video) return { files: [], images: [], failed: 0 };
+  const [fileStatus, images] = await Promise.all([
+    downloadFileRefs(channel, [{ messageId: video.messageId, fileKey: video.fileKey, fileName: video.fileName }], 1, 1),
+    video.coverFileKey
+      ? downloadImageRefs(channel, [{ messageId: video.messageId, fileKey: video.coverFileKey }], 1)
+      : Promise.resolve([]),
+  ]);
+  return { files: fileStatus.files, images, failed: fileStatus.failed };
 }
 
 /** Pull a file ref out of one sub-message's raw body. Exported for testing. */
@@ -364,7 +490,17 @@ export async function collectInboundFilesWithStatus(
   const forwardedFiles = msg.rawContentType === 'merge_forward' ? countFileTokens(msg.content) : 0;
   const expected = directFiles + forwardedFiles;
   const refs = await gatherFileRefs(channel, msg);
-  if (refs.length === 0) return { files: [], failed: expected };
+  return downloadFileRefs(channel, refs, expected);
+}
+
+export async function downloadFileRefs(
+  channel: LarkChannel,
+  refs: readonly FileRef[],
+  expected = refs.length,
+  limit = MAX_FILES,
+): Promise<InboundFileStatus> {
+  const unique = [...new Map(refs.map(ref => [ref.fileKey, ref])).values()];
+  if (unique.length === 0) return { files: [], failed: expected };
 
   await pruneOldMedia(paths.inboundDir);
   try {
@@ -374,13 +510,13 @@ export async function collectInboundFilesWithStatus(
   }
 
   const out: InboundFile[] = [];
-  let failed = Math.max(0, expected - refs.length) + Math.max(0, refs.length - MAX_FILES);
-  for (const ref of refs.slice(0, MAX_FILES)) {
+  let failed = Math.max(0, expected - unique.length) + Math.max(0, unique.length - limit);
+  for (const ref of unique.slice(0, limit)) {
     const f = await downloadOneFile(channel, ref);
     if (f) out.push(f);
     else failed++;
   }
-  log.info('intake', 'files', { found: refs.length, downloaded: out.length, failed });
+  log.info('intake', 'files', { found: unique.length, downloaded: out.length, failed });
   return { files: out, failed };
 }
 
@@ -459,6 +595,10 @@ export function stripFileTokens(text: string): string {
     .trim();
 }
 
+export function stripVideoTokens(text: string): string {
+  return text.replace(/<video\b[^<]*\/>/gu, '');
+}
+
 /**
  * Fold downloaded attachments into the user's prompt: strip the raw `<file/>`
  * placeholders, then append a manifest mapping each original filename to its
@@ -468,7 +608,10 @@ export function stripFileTokens(text: string): string {
 export function weaveFileManifest(text: string, files: InboundFile[]): string {
   const stripped = stripFileTokens(text);
   if (files.length === 0) return stripped;
-  const lines = files.map((f) => `- ${f.name} → ${f.path}`).join('\n');
+  const lines = files.map((f) => {
+    const video = /\.(?:mp4|mov|m4v|webm|avi|mkv)$/iu.test(f.name);
+    return `- ${f.name} → ${f.path}${video ? '（视频文件；可用 ffmpeg/ffprobe 提取帧）' : ''}`;
+  }).join('\n');
   const head = stripped ? `${stripped}\n\n` : '';
   return `${head}[用户上传了 ${files.length} 个附件，已保存到本地，可用 shell / 读取工具按下面的绝对路径直接打开：\n${lines}\n]`;
 }

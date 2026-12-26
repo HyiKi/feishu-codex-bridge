@@ -43,11 +43,13 @@ describe('session title pure pipeline', () => {
       text: '生产环境又超时了',
       createTime: 1,
       fromUser: true,
+      images: [],
+      files: [],
     });
     const withSender = weaveSender(withQuote, { senderId: 'ou_secret', senderName: '张三' });
     const fullyWoven = weaveThreadHistory(withSender, [
-      { messageId: 'old-1', senderName: '王五', text: '昨天发布过网关', createTime: 1, fromUser: true },
-      { messageId: 'old-2', senderName: '赵六', text: '日志在附件里', createTime: 2, fromUser: true },
+      { messageId: 'old-1', senderName: '王五', text: '昨天发布过网关', createTime: 1, fromUser: true, images: [], files: [] },
+      { messageId: 'old-2', senderName: '赵六', text: '日志在附件里', createTime: 2, fromUser: true, images: [], files: [] },
     ]);
 
     expect(stripBridgeMessageEnvelope(fullyWoven)).toBe(body);

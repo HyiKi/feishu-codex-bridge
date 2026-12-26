@@ -34,13 +34,106 @@ export function isDegradedCardContent(content: string): boolean {
  * `json_card` object, the parsed body itself if it isn't wrapped, or undefined on
  * malformed JSON. */
 export function parseRawCardWrapper(bodyContent: string): unknown {
+  return parseRawCardPayload(bodyContent)?.card;
+}
+
+export interface RawCardPayload {
+  card: unknown;
+  imageKeys: string[];
+}
+
+/** Parse the full `raw_card_content` envelope. Unlike {@link parseRawCardWrapper},
+ * this keeps `json_attachment.images`, where card-builder stores the actual
+ * `image_key` behind an element's numeric `imageID`. */
+export function parseRawCardPayload(bodyContent: string): RawCardPayload | undefined {
   try {
     const parsed = JSON.parse(bodyContent) as Record<string, unknown>;
-    if (typeof parsed.json_card === 'string') return JSON.parse(parsed.json_card);
-    return parsed;
+    const card = typeof parsed.json_card === 'string' ? JSON.parse(parsed.json_card) : parsed;
+    const attachment = parsed.json_attachment as Record<string, unknown> | undefined;
+    return { card, imageKeys: extractRawCardImageKeys(card, attachment) };
   } catch {
     return undefined;
   }
+}
+
+const CARD_ICON_TAGS = new Set(['standard_icon', 'ud_icon', 'icon', 'icon_button']);
+
+/**
+ * Pull downloadable image keys out of a raw card.
+ *
+ * Card-builder cards rarely embed `image_key` directly. An image element usually
+ * carries a numeric `imageID`, while the real key lives in
+ * `json_attachment.images[imageID].origin_key`. Icons use the same indirection,
+ * so icon IDs are excluded before falling back to unreferenced attachments.
+ * That fallback is important: some cards reference their body screenshot only
+ * from layout state and leave the attachment otherwise unreferenced.
+ */
+export function extractRawCardImageKeys(card: unknown, attachment?: unknown): string[] {
+  const keys: string[] = [];
+  const seenKeys = new Set<string>();
+  const contentImageIds = new Set<string>();
+  const iconImageIds = new Set<string>();
+
+  const addKey = (value: unknown): void => {
+    if (typeof value !== 'string' || !value.trim()) return;
+    const key = value.trim();
+    if (seenKeys.has(key)) return;
+    seenKeys.add(key);
+    keys.push(key);
+  };
+
+  const visit = (node: unknown, insideIcon = false): void => {
+    if (node == null) return;
+    if (Array.isArray(node)) {
+      for (const child of node) visit(child, insideIcon);
+      return;
+    }
+    if (typeof node !== 'object') return;
+    const obj = node as Record<string, unknown>;
+    const tag = typeof obj.tag === 'string' ? obj.tag : '';
+    const iconNode = insideIcon || CARD_ICON_TAGS.has(tag);
+    const property = obj.property as Record<string, unknown> | undefined;
+
+    if (!iconNode) {
+      addKey(obj.image_key);
+      addKey(obj.img_key);
+      addKey(obj.imageKey);
+      addKey(property?.image_key);
+      addKey(property?.img_key);
+      addKey(property?.imageKey);
+      const imageId = property?.imageID;
+      if (typeof imageId === 'string') contentImageIds.add(imageId);
+    } else {
+      const imageId = property?.imageID;
+      if (typeof imageId === 'string') iconImageIds.add(imageId);
+    }
+
+    for (const value of Object.values(obj)) visit(value, iconNode);
+  };
+
+  visit(card);
+
+  const attachments = attachment as
+    | { images?: Record<string, { origin_key?: unknown; originKey?: unknown }> }
+    | undefined;
+  for (const [imageId, image] of Object.entries(attachments?.images ?? {})) {
+    if (iconImageIds.has(imageId)) continue;
+    // When the card has explicit content-image references, ignore every other
+    // attachment (usually decorative assets). When it has none, keep the
+    // non-icon attachments because some layouts omit the img node entirely.
+    if (contentImageIds.size > 0 && !contentImageIds.has(imageId)) continue;
+    addKey(image?.origin_key);
+    addKey(image?.originKey);
+  }
+
+  return keys;
+}
+
+/** Parse one interactive sub-message body returned by `message.get` with
+ * `card_msg_content_type=raw_card_content`. */
+export function parseRawCardImageKeys(bodyContent: string | undefined): string[] {
+  if (!bodyContent) return [];
+  return parseRawCardPayload(bodyContent)?.imageKeys ?? [];
 }
 
 /**
@@ -74,9 +167,14 @@ function visit(node: unknown, out: string[]): void {
   if (typeof node !== 'object') return;
   const obj = node as Record<string, unknown>;
 
+  // Code blocks (and some rich-text leaves) expose text directly as
+  // `{content: "..."}` under a `contents` array rather than `property.content`.
+  if (typeof obj.content === 'string' && obj.content.trim()) out.push(obj.content);
+
   // Top-level containers (header first so the card title leads the body).
   if (obj.header) visit(obj.header, out);
   if (obj.body) visit(obj.body, out);
+  if (obj.contents) visit(obj.contents, out);
 
   const prop = obj.property as Record<string, unknown> | undefined;
   if (!prop) return;
@@ -99,6 +197,7 @@ function visit(node: unknown, out: string[]): void {
   visit(prop.elements, out);
   visit(prop.columns, out);
   visit(prop.actions, out);
+  visit(prop.contents, out);
 }
 
 /**
@@ -111,6 +210,44 @@ export async function fetchInteractiveCardText(
   channel: LarkChannel,
   messageId: string,
 ): Promise<string | undefined> {
+  return (await fetchInteractiveCardPayload(channel, messageId))?.text;
+}
+
+export interface InteractiveCardPayload {
+  text: string;
+  imageKeys: string[];
+}
+
+const CARD_PAYLOAD_CACHE_TTL_MS = 10 * 60_000;
+const cardPayloadCache = new Map<string, { at: number; value: InteractiveCardPayload }>();
+const cardPayloadInFlight = new Map<string, Promise<InteractiveCardPayload | undefined>>();
+
+/** Re-fetch an interactive card once and return both its readable text and
+ * downloadable image keys. The short-lived cache avoids a second API request
+ * when the same card is enriched as the triggering message and again as topic
+ * history. */
+export async function fetchInteractiveCardPayload(
+  channel: LarkChannel,
+  messageId: string,
+): Promise<InteractiveCardPayload | undefined> {
+  const cached = cardPayloadCache.get(messageId);
+  if (cached && Date.now() - cached.at < CARD_PAYLOAD_CACHE_TTL_MS) return cached.value;
+  const inFlight = cardPayloadInFlight.get(messageId);
+  if (inFlight) return inFlight;
+
+  const request = fetchInteractiveCardPayloadUncached(channel, messageId);
+  cardPayloadInFlight.set(messageId, request);
+  try {
+    return await request;
+  } finally {
+    cardPayloadInFlight.delete(messageId);
+  }
+}
+
+async function fetchInteractiveCardPayloadUncached(
+  channel: LarkChannel,
+  messageId: string,
+): Promise<InteractiveCardPayload | undefined> {
   let body: string | undefined;
   try {
     const res = await channel.rawClient.im.v1.message.get({
@@ -123,8 +260,20 @@ export async function fetchInteractiveCardText(
     return undefined;
   }
   if (!body) return undefined;
-  const card = parseRawCardWrapper(body);
-  if (card == null) return undefined;
-  const text = extractRawCardText(card);
-  return text.trim() ? text : undefined;
+  const payload = parseRawCardPayload(body);
+  if (!payload) return undefined;
+  const text = extractRawCardText(payload.card);
+  const value = { text: text.trim() ? text : '', imageKeys: payload.imageKeys };
+  if (!value.text && value.imageKeys.length === 0) return undefined;
+  cardPayloadCache.set(messageId, { at: Date.now(), value });
+  return value;
+}
+
+/** Resolve only the image refs from an interactive card. Used by inbound media
+ * collection without forcing text enrichment on non-degraded cards. */
+export async function fetchInteractiveCardImageKeys(
+  channel: LarkChannel,
+  messageId: string,
+): Promise<string[]> {
+  return (await fetchInteractiveCardPayload(channel, messageId))?.imageKeys ?? [];
 }

@@ -8,6 +8,9 @@ import type { VoiceReply, VoiceService } from './types';
 export interface IngestedContext {
   text: string;
   voice?: VoiceReply;
+  /** Extra native images produced while ingesting a message (for example a
+   * video cover). */
+  images?: string[];
 }
 
 export async function ingestVoice(
