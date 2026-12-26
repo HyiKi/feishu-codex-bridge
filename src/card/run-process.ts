@@ -3,6 +3,7 @@ import { md as markdown, type CardElement } from './cards';
 import { processPanel } from './process-panel';
 import { renderRichText } from './markdown-render';
 import { toolPresentation, toolArguments } from './tool-presentation';
+import { isRedactedPathOnly, redactLocalPaths } from '../core/path-redaction';
 import type { Block, ToolEntry, RunState, Terminal } from './run-state';
 
 const PROCESS_BODY_BUDGET = 22_000;
@@ -22,7 +23,9 @@ export function buildProcessBody(
   blocks: readonly Block[],
   images?: ReadonlyMap<string, string>,
   componentBudget = PROCESS_COMPONENT_BUDGET,
+  opts: { business?: boolean } = {},
 ): CardElement[] {
+  if (opts.business) return businessProcessBody(blocks);
   const rich = processUnits(blocks, false, images);
   const richElements = rich.map(unit => unit.element);
   if (fitsProcessBudget(richElements, 0, componentBudget)) return richElements;
@@ -41,6 +44,75 @@ export function buildProcessBody(
   const omitted = compact.slice(keptUnits).reduce((total, unit) => total + unit.itemCount, 0);
   if (omitted > 0) kept.push(markdown(`_…后续 ${String(omitted)} 项过程已省略（卡片容量限制）_`));
   return kept;
+}
+
+const BUSINESS_PROCESS_MAX = 3;
+const BUSINESS_STAGE_TEXT_MAX = 800;
+
+type BusinessToolCategory = 'file' | 'config' | 'search' | 'skill' | 'image' | 'system';
+
+const BUSINESS_TOOL_LABEL: Record<BusinessToolCategory, string> = {
+  file: '核对业务资料',
+  config: '更新业务配置',
+  search: '查找业务资料',
+  skill: '读取业务规则',
+  image: '查看相关图片',
+  system: '查询业务系统',
+};
+
+/** Business cards show a few plain-language steps, never tool bodies. Commands
+ * are omitted entirely. Intermediate text is kept as folded stage records so a
+ * reader can trace how the conclusion was reached, while the final answer stays
+ * below in the terminal card. */
+function businessProcessBody(blocks: readonly Block[]): CardElement[] {
+  const order: BusinessToolCategory[] = [];
+  const latest = new Map<BusinessToolCategory, ToolEntry>();
+  const stages: string[] = [];
+  for (const block of blocks) {
+    if (block.kind === 'text') {
+      const content = block.content.trim();
+      if (content) stages.push(truncate(redactLocalPaths(content), BUSINESS_STAGE_TEXT_MAX));
+      continue;
+    }
+    if (block.kind !== 'tool') continue;
+    const category = businessToolCategory(block.tool);
+    if (!category) continue;
+    if (!latest.has(category)) order.push(category);
+    latest.set(category, block.tool);
+  }
+  if (order.length === 0 && stages.length === 0) return [];
+
+  const shown = order.slice(0, BUSINESS_PROCESS_MAX);
+  const lines = shown.map((category) =>
+    `• ${businessToolStatus(latest.get(category)!)}${BUSINESS_TOOL_LABEL[category]}`,
+  );
+  if (order.length > shown.length) lines.push(`• 另有 ${String(order.length - shown.length)} 个核对步骤`);
+  if (stages.length > 0) {
+    if (lines.length > 0) lines.push('');
+    lines.push('阶段性记录');
+    stages.forEach((stage, index) => {
+      lines.push(`${String(index + 1)}. ${stage.replace(/\n/gu, '\n   ')}`);
+    });
+  }
+  return [markdown(lines.join('\n'))];
+}
+
+function businessToolCategory(tool: ToolEntry): BusinessToolCategory | undefined {
+  if (tool.kind === 'command') return undefined;
+  const title = tool.title.toLowerCase();
+  if (tool.kind === 'file') {
+    return /编辑|写入|新建|删除|update|write|edit|apply_patch/u.test(title) ? 'config' : 'file';
+  }
+  if (tool.kind === 'search') return 'search';
+  if (/skill|read_skill|load_skill/u.test(title)) return 'skill';
+  if (/view_image|image_view|open_image/u.test(title)) return 'image';
+  return 'system';
+}
+
+function businessToolStatus(tool: ToolEntry): string {
+  if (tool.status === 'running') return '正在';
+  if (tool.status === 'error') return '未能';
+  return '已';
 }
 
 function fitsProcessBudget(
@@ -81,7 +153,7 @@ function processUnits(
     }
     if (block.content.trim() === '') continue;
     flushTools();
-    const content = truncate(block.content, block.kind === 'reasoning' ? REASONING_MAX : TEXT_MAX);
+    const content = redactLocalPaths(truncate(block.content, block.kind === 'reasoning' ? REASONING_MAX : TEXT_MAX));
     const elements = renderRichText(content, images);
     elements.forEach(element => units.push({ element, itemCount: 1 }));
   }
@@ -127,13 +199,14 @@ function compactToolUnits(tools: readonly ToolEntry[]): ProcessUnit[] {
 function compactToolEntry(tool: ToolEntry): string {
   const presentation = toolPresentation(tool);
   const command = tool.kind === 'command' ? tool.title : presentation.command;
-  const parts = [`**${presentation.header}**`];
+  const parts = [`**${redactLocalPaths(presentation.header)}**`];
   if (command !== undefined) {
-    parts.push(codeBlock(command, 'bash'));
+    parts.push(codeBlock(redactLocalPaths(command), 'bash'));
     const args = extraToolArguments(tool, command);
     if (args) parts.push(`**调用参数**\n${codeBlock(truncateWithNotice(args, DETAIL_MAX), 'json')}`);
   } else if (tool.detail !== undefined) {
-    parts.push(`**调用参数**\n${codeBlock(truncateWithNotice(tool.detail, DETAIL_MAX))}`);
+    const detail = visibleDetail(tool.detail);
+    if (detail) parts.push(`**调用参数**\n${codeBlock(truncateWithNotice(detail, DETAIL_MAX))}`);
   } else {
     parts.push(`**操作**\n${codeBlock(tool.title)}`);
   }
@@ -144,7 +217,7 @@ function compactToolEntry(tool: ToolEntry): string {
 function toolPanel(tool: ToolEntry): CardElement {
   const presentation = toolPresentation(tool);
   return processPanel(
-    presentation.header,
+    redactLocalPaths(presentation.header),
     [markdown(toolBodyMarkdown(tool) || '_无输出_')],
     false,
     { icon: presentation.icon, bodyIndent: 20, spacing: 8 },
@@ -155,17 +228,19 @@ function toolBodyMarkdown(tool: ToolEntry): string {
   const command = commandFor(tool);
   const parts: string[] = [];
   if (command !== undefined) {
-    parts.push(`**命令**\n${codeBlock(command, 'bash')}`);
+    parts.push(`**命令**\n${codeBlock(redactLocalPaths(command), 'bash')}`);
     const args = extraToolArguments(tool, command);
     if (args) parts.push(`**调用参数**\n${codeBlock(truncateWithNotice(args, DETAIL_MAX), 'json')}`);
   } else if (tool.detail !== undefined) {
-    parts.push(`**调用参数**\n${codeBlock(truncateWithNotice(tool.detail, DETAIL_MAX))}`);
+    const detail = visibleDetail(tool.detail);
+    if (detail) parts.push(`**调用参数**\n${codeBlock(truncateWithNotice(detail, DETAIL_MAX))}`);
   } else {
     parts.push(`**操作**\n${codeBlock(tool.title)}`);
   }
 
   if (tool.output !== undefined && tool.output !== '') {
-    parts.push(`**${tool.status === 'error' ? '错误' : '输出'}**\n${codeBlock(truncateWithNotice(tool.output, OUTPUT_MAX))}`);
+    const output = redactLocalPaths(truncateWithNotice(tool.output, OUTPUT_MAX));
+    parts.push(`**${tool.status === 'error' ? '错误' : '输出'}**\n${codeBlock(output)}`);
   } else if (tool.status === 'running') {
     parts.push('_运行中…_');
   } else if (tool.kind === 'search') {
@@ -183,10 +258,39 @@ function commandFor(tool: ToolEntry): string | undefined {
 function extraToolArguments(tool: ToolEntry, command: string): string | undefined {
   const args = toolArguments(tool.detail);
   if (args) {
-    const extra = Object.fromEntries(Object.entries(args).filter(([key, value]) => !((key === 'command' || key === 'cmd') && value === command)));
+    const extra = Object.fromEntries(Object.entries(args)
+      .filter(([key, value]) => !((key === 'command' || key === 'cmd') && value === command))
+      .filter(([key]) => !LOCATION_ARGUMENTS.has(key))
+      .map(([key, value]) => [key, redactValue(value)]));
     return Object.keys(extra).length ? JSON.stringify(extra, null, 2) : undefined;
   }
-  return tool.detail !== undefined && tool.detail !== command ? tool.detail : undefined;
+  return tool.detail !== undefined && tool.detail !== command ? visibleDetail(tool.detail) : undefined;
+}
+
+const LOCATION_ARGUMENTS = new Set([
+  'cwd',
+  'pwd',
+  'workdir',
+  'working_directory',
+  'workingDirectory',
+  'project_root',
+  'projectRoot',
+  'repo_root',
+  'repoRoot',
+]);
+
+function redactValue(value: unknown): unknown {
+  if (typeof value === 'string') return redactLocalPaths(value);
+  if (Array.isArray(value)) return value.map(redactValue);
+  if (value !== null && typeof value === 'object') {
+    return Object.fromEntries(Object.entries(value).map(([key, entry]) => [key, redactValue(entry)]));
+  }
+  return value;
+}
+
+function visibleDetail(detail: string): string | undefined {
+  const redacted = redactLocalPaths(detail);
+  return isRedactedPathOnly(redacted) ? undefined : redacted;
 }
 
 function toolGroupTitle(tools: readonly ToolEntry[]): string {
@@ -219,7 +323,8 @@ export function processTitle(
 ): string {
   const label = elapsedMs === undefined || !Number.isFinite(elapsedMs) ? '执行过程' : `${status === 'running' ? '已处理' : '用时'} ${formatElapsed(elapsedMs)}`;
   const suffix = status === 'interrupted' ? ' · 已停止' : status === 'idle_timeout' ? ' · 已超时' : status === 'error' ? ' · 失败' : '';
-  const activity = progressTitle?.replace(/\s+/gu, ' ').trim();
+  const redactedActivity = progressTitle ? redactLocalPaths(progressTitle).replace(/\s+/gu, ' ').trim() : '';
+  const activity = isRedactedPathOnly(redactedActivity) ? undefined : redactedActivity;
   const lead = status === 'error' ? '❌ ' : status === 'running' && activity ? '⏳ ' : '';
   const activityPrefix = activity ? `${activity} · ` : '';
   return `${lead}${activityPrefix}${label}${suffix}`;

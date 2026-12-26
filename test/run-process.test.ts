@@ -64,4 +64,89 @@ describe('ordered run process', () => {
     expect(panel.elements[0]!.content).toContain('````\n```\ninner\n```\n````');
     expect(panel.elements[0]!.content).toContain('**退出码** `1`');
   });
+
+  it('business mode keeps only plain-language steps and drops commands, paths, and outputs', () => {
+    const blocks: Block[] = [
+      {
+        kind: 'tool',
+        tool: {
+          id: 'cmd',
+          kind: 'command',
+          title: '/bin/zsh -lc "cat /Users/alice/订单.xlsx"',
+          status: 'done',
+          output: 'PRIVATE_OUTPUT',
+          exitCode: 0,
+        },
+      },
+      {
+        kind: 'tool',
+        tool: {
+          id: 'file',
+          kind: 'file',
+          title: '读取 /Users/alice/订单.xlsx',
+          status: 'done',
+        },
+      },
+      {
+        kind: 'tool',
+        tool: {
+          id: 'search',
+          kind: 'search',
+          title: '搜索订单',
+          status: 'done',
+        },
+      },
+      {
+        kind: 'tool',
+        tool: {
+          id: 'mcp',
+          kind: 'tool',
+          title: 'mcp__erp__query',
+          status: 'done',
+        },
+      },
+      {
+        kind: 'text',
+        id: 'stage',
+        content: '阶段性结论：已确认任务在 15:34 触发，目前仍在核对完成码。',
+        streaming: false,
+      },
+    ];
+
+    const json = JSON.stringify(buildProcessBody(blocks, undefined, undefined, { business: true }));
+    expect(json).toContain('已核对业务资料');
+    expect(json).toContain('已查找业务资料');
+    expect(json).toContain('已查询业务系统');
+    expect(json).toContain('阶段性记录');
+    expect(json).toContain('已确认任务在 15:34 触发');
+    expect(json).not.toContain('/Users/alice');
+    expect(json).not.toContain('PRIVATE_OUTPUT');
+    expect(json).not.toContain('cat /Users');
+    expect(json).not.toContain('echo');
+  });
+
+  it('business mode keeps stage text even when the turn had no tool call', () => {
+    const json = JSON.stringify(buildProcessBody([
+      {
+        kind: 'text',
+        id: 'stage-only',
+        content: '阶段性结论：配置存在，但尚未确认当前是否启用。',
+        streaming: false,
+      },
+    ], undefined, undefined, { business: true }));
+    expect(json).toContain('阶段性记录');
+    expect(json).toContain('尚未确认当前是否启用');
+  });
+
+  it('business mode lists every stage record without omitting older entries', () => {
+    const blocks: Block[] = Array.from({ length: 7 }, (_, index) => ({
+      kind: 'text',
+      id: `stage-${String(index)}`,
+      content: `阶段 ${String(index + 1)} 已完成`,
+      streaming: false,
+    }));
+    const json = JSON.stringify(buildProcessBody(blocks, undefined, undefined, { business: true }));
+    for (let index = 1; index <= 7; index += 1) expect(json).toContain(`阶段 ${String(index)} 已完成`);
+    expect(json).not.toContain('已省略');
+  });
 });

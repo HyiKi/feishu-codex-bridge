@@ -433,6 +433,40 @@ describe('buildRunCard — full command visibility', () => {
   });
 });
 
+describe('buildRunCard — business mode', () => {
+  it('renders only high-level business steps and never leaks command output or paths', () => {
+    const rs = run([
+      {
+        type: 'tool_use',
+        itemId: 'cmd',
+        title: '/bin/zsh -lc "cat /Users/alice/订单.xlsx"',
+        kind: 'command',
+      },
+      { type: 'tool_result', itemId: 'cmd', output: 'PRIVATE_OUTPUT', exitCode: 0 },
+      {
+        type: 'tool_use',
+        itemId: 'file',
+        title: '读取 /Users/alice/订单.xlsx',
+        kind: 'file',
+      },
+      { type: 'tool_result', itemId: 'file', exitCode: 0 },
+      { type: 'text', itemId: 'stage', text: '阶段性结论：已确认任务在 15:34 触发。' },
+      { type: 'text', itemId: 'answer', text: '结论：订单已正常出库。' },
+      { type: 'done', turnId: 't-business' },
+    ]);
+
+    const json = JSON.stringify(buildRunCard({ rs, businessMode: true }));
+    expect(json).toContain('已核对业务资料');
+    expect(json).toContain('阶段性记录');
+    expect(json).toContain('已确认任务在 15:34 触发');
+    expect(json).toContain('结论：订单已正常出库');
+    expect(json.match(/结论：订单已正常出库/gu)).toHaveLength(1);
+    expect(json).not.toContain('/Users/alice');
+    expect(json).not.toContain('PRIVATE_OUTPUT');
+    expect(json).not.toContain('cat /Users');
+  });
+});
+
 describe('context usage gauge', () => {
   it('stores the latest usage from context_usage events', () => {
     const rs = run([

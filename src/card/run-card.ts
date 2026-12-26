@@ -120,6 +120,9 @@ export interface RunCardState {
   requesterOpenId?: string;
   /** drop tool blocks from the render (pref) */
   showTools?: boolean;
+  /** business-facing ELI5 process/answer card; commands and raw tool details
+   * are hidden even when showTools is on. */
+  businessMode?: boolean;
   /** model id for the bottom-right「模型 · 推理强度」footnote (e.g. 'gpt-5.5'); set
    * when 模型显示 is running OR always. Absent ⇒ no footnote (default / off). */
   model?: string;
@@ -229,7 +232,9 @@ function renderRunning(state: RunState, rc: RunCardState): CardElement[] {
   const answerIdx = currentAnswerIndex(state.blocks);
   const processBlocks = state.blocks.filter((b, i) =>
     i !== answerIdx && b.kind !== 'reasoning' && (rc.showTools !== false || b.kind !== 'tool'));
-  const process = buildProcessBody(processBlocks, rc.images);
+  const process = buildProcessBody(processBlocks, rc.images, undefined, {
+    business: rc.businessMode === true,
+  });
   const title = processTitle(state.terminal, runElapsedMs(state), rc.progressTitle);
   if (process.length) elements.push(processPanel(title, process, true));
   else if (state.startedAt !== undefined) elements.push(md(`<font color='grey'>${title}</font>`));
@@ -312,7 +317,9 @@ function renderTerminal(state: RunState, rc: RunCardState): CardElement[] {
   const blocks = rc.showTools === false ? processBlocks.filter((b) => b.kind !== 'tool') : processBlocks;
   const processBudget = rc.localFiles?.links.length
     ? Math.max(10, Math.min(PROCESS_COMPONENT_BUDGET, 170 - fileComponentCount(answerElements))) : PROCESS_COMPONENT_BUDGET;
-  const processEls = buildProcessBody(blocks, rc.images, processBudget);
+  const processEls = buildProcessBody(blocks, rc.images, processBudget, {
+    business: rc.businessMode === true,
+  });
   const title = processTitle(state.terminal, runElapsedMs(state), rc.progressTitle);
   if (processEls.length) elements.push(processPanel(title, processEls, false));
   else if (state.startedAt !== undefined) elements.push(md(`<font color='grey'>${title}</font>`));

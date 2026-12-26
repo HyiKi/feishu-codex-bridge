@@ -7,6 +7,8 @@ import type { AgentEvent, AgentInput } from '../src/agent/types';
 const fake = vi.hoisted(() => ({
   groupMode: 'single' as 'single' | 'multi',
   clarifyBeforeAct: false,
+  agentInstructions: '',
+  answerStyle: 'business' as 'business' | 'technical',
   backend: { capabilities: { steer: true }, id: 'codex', listModels: vi.fn(async () => []), resumeThread: vi.fn(), startThread: vi.fn() },
   voice: vi.fn(async (_channel: unknown, msg: NormalizedMessage) => ({ text: '语音正文', voice: { messageId: msg.messageId, text: '语音正文', transcribed: true } })),
   live: vi.fn(),
@@ -20,7 +22,15 @@ vi.mock('../src/core/logger', () => ({ log: fake.log, withTrace: (_ctx: unknown,
 vi.mock('../src/agent', async (original) => ({ ...await original<object>(), createBackend: () => fake.backend }));
 vi.mock('../src/project/registry', async (original) => ({
   ...await original<object>(),
-  getProjectByChatId: async () => ({ name: 'test', chatId: 'chat', cwd: '/test', groupMode: fake.groupMode, clarifyBeforeAct: fake.clarifyBeforeAct }),
+  getProjectByChatId: async () => ({
+    name: 'test',
+    chatId: 'chat',
+    cwd: '/test',
+    groupMode: fake.groupMode,
+    clarifyBeforeAct: fake.clarifyBeforeAct,
+    agentInstructions: fake.agentInstructions,
+    answerStyle: fake.answerStyle,
+  }),
 }));
 vi.mock('../src/bot/session-store', async (original) => ({
   ...await original<object>(),
@@ -113,6 +123,8 @@ beforeEach(() => {
   vi.clearAllMocks();
   fake.groupMode = 'single';
   fake.clarifyBeforeAct = false;
+  fake.agentInstructions = '';
+  fake.answerStyle = 'business';
   fake.voice.mockReset().mockImplementation(async (_channel, msg) => voiceResult('语音正文', msg.messageId));
   fake.backend.capabilities.steer = true;
   fake.final.mockReset().mockResolvedValue(true);
@@ -166,6 +178,41 @@ describe('message queue lifecycle', () => {
     const resumedOptions = fake.backend.resumeThread.mock.calls[0]?.[0] as { skills?: unknown } | undefined;
     expect(resumedOptions?.skills).toBeUndefined();
 
+    run.turns[0]!.resolve();
+  });
+
+  it('injects project guidance and folds business progress on resume', async () => {
+    fake.agentInstructions = 'PROJECT ROUTE';
+    const run = thread();
+    fake.backend.resumeThread.mockResolvedValue(run.t);
+    const o = setup('queue');
+
+    await o.onMessage(message('analyze this'));
+    await until(() => expect(run.consumed).toHaveLength(1));
+    expect(fake.backend.resumeThread).toHaveBeenCalledWith(
+      expect.objectContaining({ extraInstructions: expect.stringContaining('PROJECT ROUTE') }),
+    );
+    run.emit({ type: 'text', itemId: 'start', text: '正在检查文件。' });
+    run.emit({ type: 'tool_use', itemId: 'check', title: 'check-demo-file', kind: 'command' });
+    run.emit({ type: 'tool_result', itemId: 'check', exitCode: 0 });
+    run.emit({ type: 'text', itemId: 'answer', text: '文件已验证可用。' });
+    run.turns[0]!.resolve();
+    await until(() => expect(fake.log.info).toHaveBeenCalledWith('card', 'final', expect.anything()));
+    const final = JSON.stringify(fake.final.mock.calls);
+    expect(final).toContain('文件已验证可用');
+    expect(final).toContain('阶段性记录');
+    expect(final).toContain('正在检查文件');
+    expect(final).not.toContain('check-demo-file');
+  });
+
+  it('keeps technical projects out of the business answer profile', async () => {
+    fake.answerStyle = 'technical';
+    const run = thread();
+    fake.backend.resumeThread.mockResolvedValue(run.t);
+    const o = setup('queue');
+    await o.onMessage(message('查看技术详情'));
+    await until(() => expect(run.consumed).toHaveLength(1));
+    expect(fake.backend.resumeThread.mock.calls[0]?.[0].extraInstructions ?? '').not.toContain('业务展示模式');
     run.turns[0]!.resolve();
   });
 

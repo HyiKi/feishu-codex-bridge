@@ -931,8 +931,8 @@ export function buildSettingsCard(cfg: AppConfig): CardObject {
     [
       settingSection('📤 输出展示'),
       ...settingItem(
-        '🔧 工具调用',
-        '输出时显示执行的命令 / 工具调用；关掉只看最终回答。',
+        '🔧 业务工具步骤',
+        '业务模式下显示文件、搜索、集成工具的业务步骤；命令始终隐藏。关掉只看最终回答。',
         DM.setTools,
         getShowToolCalls(cfg) ? 'on' : 'off',
         [

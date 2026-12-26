@@ -4,6 +4,8 @@ import { dirname } from 'node:path';
 import { paths } from '../config/paths';
 import type { PermissionMode, ReasoningEffort } from '../agent/types';
 
+export type AnswerStyle = 'business' | 'technical';
+
 /** A project = a Feishu group bound to a fixed working directory. */
 export interface Project {
   /** unique project name (also the group name) */
@@ -75,6 +77,13 @@ export interface Project {
   /** 本项目新话题的默认推理强度。仅当所选 {@link defaultModel} 支持该 effort 时生效，
    * 否则回落该模型的 defaultEffort（claude 等不调 effort 的后端忽略）。 */
   defaultEffort?: ReasoningEffort;
+  /** 最终回答与卡片的默认表达风格。缺省按 business；technical 保留现有
+   * 技术细节和命令面板。 */
+  answerStyle?: AnswerStyle;
+  /** Project-specific developer instructions appended on thread start/resume.
+   * Keep machine-local routing rules in the project registry, not in the shared
+   * bridge source. */
+  agentInstructions?: string;
 }
 
 /**
@@ -98,6 +107,14 @@ export function defaultNoMention(p: Pick<Project, 'kind' | 'origin'>): boolean {
  */
 export function effectiveMode(p: Pick<Project, 'mode'>): PermissionMode {
   return p.mode ?? 'full';
+}
+
+/** A project's effective answer style. Missing/invalid values default to the
+ * business-facing ELI5 profile; only an explicit `technical` opts out. */
+export function effectiveAnswerStyle(
+  p: Pick<Project, 'answerStyle'> | undefined,
+): AnswerStyle {
+  return p?.answerStyle === 'technical' ? 'technical' : 'business';
 }
 
 /**

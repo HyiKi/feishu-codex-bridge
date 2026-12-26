@@ -10,12 +10,13 @@ afterEach(() => {
 });
 
 describe('progress title sidecar', () => {
-  it('sanitizes model output and rejects detail leaks', () => {
+  it('removes model formatting and preserves business identifiers', () => {
     expect(cleanProgressTitle('{"title":"核对包裹税费"}')).toBe('核对包裹税费');
     expect(cleanProgressTitle('```json\n{"title":"查询物流订单"}\n```')).toBe('查询物流订单');
     expect(cleanProgressTitle('核对包裹税费')).toBe('核对包裹税费');
-    expect(cleanProgressTitle('/Users/example/private')).toBeUndefined();
-    expect(cleanProgressTitle('https://example.com')).toBeUndefined();
+    expect(cleanProgressTitle('查看 /tmp/x')).toBe('查看 [临时路径]');
+    expect(cleanProgressTitle('打开 http://x.cn')).toBe('打开 http://x.cn');
+    expect(cleanProgressTitle('查询订单 1234567890')).toBe('查询订单 1234567890');
     expect(cleanProgressTitle('Checking package fee')).toBeUndefined();
     expect(Array.from(cleanProgressTitle('核'.repeat(30)) ?? '')).toHaveLength(16);
   });
@@ -30,6 +31,7 @@ describe('progress title sidecar', () => {
     expect(prompt).toContain('正在核对税费');
     expect(prompt).toContain('上一个标题');
     expect(prompt).toContain('查询物流订单');
+    expect(prompt).toContain('不要出现命令');
     expect(Array.from(prompt).length).toBeLessThan(5_000);
   });
 
@@ -48,7 +50,7 @@ describe('progress title sidecar', () => {
     await vi.waitFor(() => expect(changes).toContain('核对包裹税费'));
 
     expect(changes[0]).toBe('分析问题');
-    expect(changes).toContain('调用工具');
+    expect(changes).toContain('查询业务系统');
     expect(generate).toHaveBeenCalledTimes(1);
     controller.dispose();
   });

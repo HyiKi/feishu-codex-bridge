@@ -1,4 +1,5 @@
 import type { AgentEvent } from '../agent/types';
+import { isRedactedPathOnly, redactLocalPaths } from '../core/path-redaction';
 
 /** Keep the status line compact enough for mobile cards. */
 export const PROGRESS_TITLE_MAX_CHARS = 16;
@@ -59,7 +60,7 @@ export function buildProgressTitlePrompt(input: ProgressTitleInput): string {
   const reasoning = takeTail(input.reasoning, REASONING_SOURCE_MAX_CHARS);
   const tools = input.toolTitles
     .slice(-TOOL_TITLES_MAX)
-    .map((title) => takeHead(oneLine(title), TOOL_SOURCE_MAX_CHARS));
+    .map((title) => redactLocalPaths(takeHead(oneLine(title), TOOL_SOURCE_MAX_CHARS)));
 
   return [
     '你是飞书任务进度标题生成器。根据下面的信息，概括 Agent 当前正在执行的动作。',
@@ -69,7 +70,8 @@ export function buildProgressTitlePrompt(input: ProgressTitleInput): string {
     `- 标题必须是简体中文，4-${PROGRESS_TITLE_MAX_CHARS} 个汉字，动词开头；`,
     '- 只描述当前或下一步动作，例如“核对包裹税费”“查询物流订单”“检查配置”；',
     '- 不得复述推理过程，不得解释原因，不得输出英文句子；',
-    '- 不得包含路径、URL、文件名、订单号、金额、代码、字段值或任何敏感标识；',
+    '- 面向业务同事，只描述业务动作；不要出现命令、SQL、接口、脚本、文件、日志、MCP 或工具名等技术实现词；',
+    '- 不得输出本机绝对路径、用户目录或工作区路径；可保留 URL、文件名、订单号、金额、代码或字段值；',
     '- 不要输出引号、Markdown、emoji 或标点；',
     '- 如果当前动作与上一个标题基本相同，保持上一个标题。',
     '',
@@ -89,7 +91,7 @@ export function buildProgressTitlePrompt(input: ProgressTitleInput): string {
   ].join('\n');
 }
 
-/** Remove model formatting and reject labels that would leak details or break the card. */
+/** Remove model formatting and bound the title; identifiers are kept for internal diagnostics. */
 export function cleanProgressTitle(raw: string): string | undefined {
   let title = raw
     .replace(/^```(?:json)?\s*/iu, '')
@@ -109,8 +111,8 @@ export function cleanProgressTitle(raw: string): string | undefined {
     .trim();
 
   if (!title) return undefined;
-  if (/https?:\/\//iu.test(title) || /[/\\]/u.test(title)) return undefined;
-  if (/[$€£¥]/u.test(title)) return undefined;
+  title = redactLocalPaths(title);
+  if (isRedactedPathOnly(title)) return undefined;
   if (!/\p{Script=Han}/u.test(title)) return undefined;
 
   const chars = Array.from(title);
@@ -123,13 +125,13 @@ export function cleanProgressTitle(raw: string): string | undefined {
 function fallbackForTool(evt: Extract<AgentEvent, { type: 'tool_use' }>): string {
   switch (evt.kind) {
     case 'command':
-      return '执行命令';
+      return '核对业务数据';
     case 'file':
-      return '修改文件';
+      return '查看业务资料';
     case 'search':
-      return '检索资料';
+      return '查找业务资料';
     default:
-      return '调用工具';
+      return '查询业务系统';
   }
 }
 
