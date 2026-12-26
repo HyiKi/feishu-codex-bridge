@@ -6,7 +6,9 @@ import { ensureRegistry, currentBot } from '../../config/bots';
 import { loadConfig } from '../../config/store';
 import { isComplete } from '../../config/schema';
 import { resolveAppSecret } from '../../config/secret-resolver';
-import { buildEventConfigUrl } from '../../config/scopes';
+import { buildEventConfigUrl, buildScopeGrantUrl } from '../../config/scopes';
+import { PersonalInbox, READ_SCOPES, SEND_SCOPE, SourceError } from '../../mentions/feishu';
+import { checkDraftModel } from '../../mentions/draft';
 import { diagnoseEventSubscription, summarizeEventDiagnosis } from '../../utils/event-diagnosis';
 import { createBackend } from '../../agent';
 import { spawnProcessSync } from '../../platform/spawn';
@@ -24,7 +26,7 @@ interface Check {
  * M0 scope: codex CLI + login, lark-cli, config presence. Connection/session
  * checks come online once the bridge runs (M1+).
  */
-export async function runDoctor(): Promise<void> {
+export async function runDoctor(options: { mentions?: boolean } = {}): Promise<void> {
   const checks: Check[] = [];
 
   // codex CLI — 经默认后端的 doctor() 探测（M-8：不再深 import codex 探测）
@@ -80,6 +82,36 @@ export async function runDoctor(): Promise<void> {
   // 配置齐全）。缺 scope / 网络不通 → warn 降级（⚠️，不计失败、不挡 exit code）。
   if (cur && existsSync(paths.configFile)) {
     checks.push(await checkEventSubscription());
+    const cfg = await loadConfig();
+    if (isComplete(cfg) && (options.mentions || cfg.preferences?.mentionAssistant?.enabled)) {
+      const name = '个人 @ 回复建议';
+      const owner = cfg.preferences?.access?.ownerOpenId;
+      const prefs = cfg.preferences?.mentionAssistant;
+      const app = cfg.accounts.app;
+      if (!owner) checks.push({ name, ok: false, detail: '请先设置机器人所有者' });
+      else {
+        const inbox = new PersonalInbox(app.id, owner, prefs?.profile);
+        try {
+          const scopes = prefs?.allowSend ? [...READ_SCOPES, SEND_SCOPE] : READ_SCOPES;
+          await inbox.checkIdentity(scopes);
+          const now = Date.now();
+          // Only a read probe. No generation, state file, private card or reply.
+          await inbox.search(now - 60_000, now).next();
+          if (prefs?.enabled) checkDraftModel(prefs);
+          checks.push({ name, ok: true, detail: '身份及消息检索正常，' +
+            (prefs?.enabled ? (prefs.allowSend ? '已配置本人点击后发送' : '已配置仅推荐') +
+              `，本机网关 · ${prefs.model} · ${prefs.effort ?? '默认推理强度'}` : '功能未开启') });
+        } catch (err) {
+          const missing = err instanceof SourceError ? err.missing : undefined;
+          const detail = missing?.length
+            ? '缺少用户授权 ' + missing.join('、') + '。请核对应用权限并完成个人授权 ' + buildScopeGrantUrl(app.id, app.tenant, missing)
+            : err instanceof SourceError && err.reason === 'wrong-account'
+              ? '请检查用户登录、应用和机器人所有者是否一致'
+              : '请检查飞书用户登录、消息检索和模型网关配置';
+          checks.push({ name, ok: false, detail });
+        }
+      }
+    }
   }
 
   // render

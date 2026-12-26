@@ -91,6 +91,19 @@ export interface AppAccess {
 }
 
 export interface AppPreferences {
+  /** Only the explicitly configured owner can receive personal @ suggestions. */
+  mentionAssistant?: {
+    enabled: boolean;
+    /** Only the local Responses gateway may forward prompts to the chosen model. */
+    engine?: 'responses';
+    responsesUrl: string;
+    model: string;
+    effort?: ReasoningEffort;
+    pollSeconds?: number;
+    /** A separate opt-in for replying as the owner after their card click. */
+    allowSend?: boolean;
+    profile?: string;
+  };
   /** Opt-in Feishu ASR; unavailable recognition preserves the original audio. */
   voice?: import('../voice/types').VoiceConfig;
   /** 空白项目的默认父目录。仅通过 config.json 配置；缺省时仍使用

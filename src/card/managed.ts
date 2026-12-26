@@ -91,6 +91,7 @@ export async function sendManagedCard(
   replyTo?: string,
   replyInThread = false,
   receiveIdType: 'chat_id' | 'open_id' = 'chat_id',
+  uuid?: string,
 ): Promise<ManagedCardSendResult> {
   stampRenderToken(card);
   const data = await serializeRuntimeCard(card, channel.rawClient);
@@ -113,7 +114,7 @@ export async function sendManagedCard(
     } else {
       const sent = await channel.rawClient.im.v1.message.create({
         params: { receive_id_type: receiveIdType },
-        data: { receive_id: to, msg_type: 'interactive', content },
+        data: { receive_id: to, msg_type: 'interactive', content, ...(uuid ? { uuid } : {}) },
       });
       messageId = (sent as { data?: { message_id?: string } }).data?.message_id;
     }
@@ -146,7 +147,11 @@ export async function updateManagedCard(
   channel: LarkChannel,
   messageId: string,
   card: object,
+  persisted?: Readonly<ManagedEntry>,
 ): Promise<boolean> {
+  // Owner-only cards may outlive the process. Only rebind from local state,
+  // never from callback fields supplied by the client.
+  if (persisted && !byMessageId.has(messageId)) byMessageId.set(messageId, { ...persisted });
   const entry = byMessageId.get(messageId);
   if (!entry) {
     // The silent failure that made "返回菜单又没用了" invisible: no mapping (e.g.

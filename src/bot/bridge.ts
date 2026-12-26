@@ -7,6 +7,8 @@ import { createOrchestrator } from './handle-message';
 import { paths } from '../config/paths';
 import { listProjects } from '../project/registry';
 import { createCliBridgeService, shouldStartCliBridge } from '../cli-bridge';
+import { createMentionAssistant } from '../mentions/service';
+import { ACTION as MENTION_ACTION } from '../mentions/card';
 
 /** True when `cwd` is a registered project's working dir (or a subdir of one) —
  *  drives the 'bound_projects' notify scope. Trailing slashes normalized so
@@ -88,7 +90,15 @@ export async function startBridge(opts: BridgeOptions): Promise<BridgeHandle> {
     isBoundProject: cwdIsBoundProject,
   });
   const orchestrator = createOrchestrator(channel, opts.cfg, opts.fallbackCwd, cliBridge);
-  channel.on('message', orchestrator.onMessage);
+  const personal = await createMentionAssistant(opts.cfg, channel).catch(() => {
+    log.warn('mentions', 'unavailable');
+    return undefined;
+  });
+  if (personal) orchestrator.dispatcher.on(MENTION_ACTION, ctx => { void personal.handle(ctx); });
+  channel.on('message', msg => {
+    void personal?.onMessage(msg);
+    return orchestrator.onMessage(msg);
+  });
   channel.on('cardAction', orchestrator.dispatcher.handle);
   // Cloud-doc comments: @bot in a doc comment (drive.notice.comment_add_v1) →
   // reply in the same comment thread.
@@ -148,6 +158,7 @@ export async function startBridge(opts: BridgeOptions): Promise<BridgeHandle> {
   channel.on('reconnected', () => log.info('ws', 'reconnected'));
 
   await channel.connect();
+  personal?.start();
   // Never let an optional local-agent IPC bind failure (EADDRINUSE/EACCES) tear
   // down an already-connected bot — log and stay up, mirroring shutdown's catch.
   if (shouldStartCliBridge(opts.cfg)) {
@@ -159,6 +170,7 @@ export async function startBridge(opts: BridgeOptions): Promise<BridgeHandle> {
   const shutdown = async (): Promise<void> => {
     if (closed) return;
     closed = true;
+    personal?.shutdown();
     await orchestrator.shutdown();
     await cliBridge.shutdown().catch((err) => log.fail('cli-bridge', err, { phase: 'shutdown' }));
     await channel.disconnect().catch((err) => log.fail('ws', err, { phase: 'disconnect' }));

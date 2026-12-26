@@ -126,8 +126,9 @@ bot
 program
   .command('doctor')
   .description('本地自检：codex / 登录 / lark-cli / 当前机器人配置')
-  .action(async () => {
-    await runDoctor();
+  .option('--mentions', '额外检查个人 @ 推荐的用户身份和消息检索权限')
+  .action(async (opts: { mentions?: boolean }) => {
+    await runDoctor(opts);
   });
 
 // Internal plumbing — the `secrets-getter` wrapper execs `secrets get` to
