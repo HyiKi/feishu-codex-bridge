@@ -1,7 +1,8 @@
-import { card, columns, hr, imagePill, md, mdStream, note, type CardElement, type CardObject, type HeaderTemplate } from './cards';
+import { columns, imagePill, md, mdStream, type CardElement } from './cards';
 import {
   codeSpans,
   extractCardFences,
+  extractChartFences,
   fileName,
   hasImageRef,
   neutraliseRefsInCode,
@@ -10,27 +11,21 @@ import {
 } from './md-scan';
 
 /**
- * Markdown → card-element rendering for outbound replies. Two jobs:
+ * Markdown → card-element rendering for outbound replies. {@link renderRichText}
+ * turns a markdown answer into card elements, splitting out `![alt](src)` images
+ * (resolved to `img_key` via the upload map) into real `img` elements
+ * interleaved with the text. A source that isn't in the map NEVER falls back to
+ * raw `![](src)` markdown: the feishu client parses that syntax into an image
+ * node and resolves the target as an `image_key`, so a filesystem path renders
+ * as a broken image and can stall the element's typewriter (issue #14 "一显示就卡").
+ * An unresolved ref becomes an explicit 「未能显示」 plus its path as inline code.
  *
- *  1. {@link renderRichText} — turn a markdown answer into card elements,
- *     splitting out `![alt](src)` images (resolved to `img_key` via the upload
- *     map) into real `img` elements interleaved with the text. A source that
- *     isn't in the map NEVER falls back to raw `![](src)` markdown: the feishu
- *     client parses that syntax into an image node and resolves the target as an
- *     `image_key`, so a filesystem path renders as a broken image and can stall
- *     the element's typewriter (issue #14 "一显示就卡"). An unresolved ref
- *     becomes an explicit 「未能显示」 plus its path as inline code — visible,
- *     copyable, and never an image node.
- *     It also strips ```feishu-card fences, which are hoisted into their own card.
+ * It also strips ```feishu-card fences (hoisted into their own cards at
+ * terminal) and ```feishu-chart fences (rendered as a separate chart card), so
+ * neither raw fence ever leaks into the run card.
  *
- *  2. {@link buildCleanCard} — parse one ```feishu-card fence's markdown into a
- *     standalone card: a leading heading becomes the card header, `---` → hr,
- *     `> …` → grey note, everything else → markdown (with inline images). The
- *     bridge owns this mapping so the emitted card is always valid schema 2.0 —
- *     codex only writes markdown, never hand-rolled (often wrong) card JSON.
- *
- * Both share the same scanner ({@link ./md-scan}) and the `src → image_key` map
- * produced by {@link ./outbound-images}.
+ * The scanner ({@link ./md-scan}) and the `src → image_key` map produced by
+ * {@link ./outbound-images} are shared with the report renderer.
  */
 
 type ImageMap = ReadonlyMap<string, string>;
@@ -71,7 +66,9 @@ function pillTitle(alt: string, src: string): string {
  */
 export function renderRichText(text: string, images: ImageMap = NO_IMAGES, opts: RenderOptions = {}): CardElement[] {
   // A running card keeps the fence visible; only the terminal render hoists it.
-  const raw = opts.live ? text : extractCardFences(text).stripped;
+  // Chart envelopes are never user-facing text: strip them in both modes.
+  const withoutCharts = extractChartFences(text).stripped;
+  const raw = opts.live ? withoutCharts : extractCardFences(withoutCharts).stripped;
   const body = neutraliseRefsInCode(raw, codeSpans(raw));
   if (!hasImageRef(body)) {
     const t = body.trim();
@@ -156,59 +153,4 @@ export function renderRichText(text: string, images: ImageMap = NO_IMAGES, opts:
     if (tail?.tag === 'markdown') els[els.length - 1] = mdStream(String(tail.content), opts.streamTailId);
   }
   return els;
-}
-
-/**
- * Build a standalone clean card from one ```feishu-card fence's markdown. A
- * leading heading (`# …`) becomes the card header (blue); the rest is split
- * into blocks on blank lines and mapped element-by-element.
- */
-export function buildCleanCard(
-  fenceMarkdown: string,
-  images: ImageMap = NO_IMAGES,
-  template: HeaderTemplate = 'blue',
-): CardObject {
-  const lines = fenceMarkdown.split('\n');
-  let start = 0;
-  while (start < lines.length && lines[start]?.trim() === '') start++;
-  const headingMatch = lines[start]?.match(/^#{1,6}\s+(.+?)\s*$/);
-  const title = headingMatch ? headingMatch[1] : '';
-  if (headingMatch) start++;
-
-  const bodyMarkdown = lines.slice(start).join('\n').trim();
-  const elements = renderCleanBody(bodyMarkdown, images);
-  // A card needs at least one body element — fall back to the title (or a
-  // spacer) so a title-only fence still produces a valid card.
-  const body = elements.length > 0 ? elements : [md(title || ' ')];
-
-  return card(body, {
-    ...(title ? { header: { title, template } } : {}),
-    summary: title || '卡片',
-  });
-}
-
-/** Split clean-card body markdown into blocks (on blank lines) and map each to
- * an element: a markdown rule → hr, a `> …` quote block → note, anything else →
- * image-aware markdown. */
-function renderCleanBody(bodyMarkdown: string, images: ImageMap): CardElement[] {
-  const out: CardElement[] = [];
-  for (const raw of bodyMarkdown.split(/\n{2,}/)) {
-    const block = raw.trim();
-    if (!block) continue;
-    if (/^(-{3,}|\*{3,}|_{3,})$/.test(block)) {
-      out.push(hr());
-      continue;
-    }
-    const blockLines = block.split('\n');
-    if (blockLines.every((l) => l.trim() === '' || /^\s*>\s?/.test(l))) {
-      const noteText = blockLines
-        .map((l) => l.replace(/^\s*>\s?/, ''))
-        .join('\n')
-        .trim();
-      if (noteText) out.push(note(noteText));
-      continue;
-    }
-    out.push(...renderRichText(block, images));
-  }
-  return out;
 }

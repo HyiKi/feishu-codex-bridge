@@ -14,6 +14,8 @@
  * static selects deliver the chosen option's `value` in `action.option`.
  */
 
+import { normalizeFeishuMarkdown } from './feishu-markdown';
+
 export type CardObject = Record<string, unknown>;
 export type CardElement = Record<string, unknown>;
 
@@ -101,13 +103,13 @@ export function card(
 
 /** A markdown text block (**bold**, `code`, links, emoji). */
 export function md(content: string): CardElement {
-  return { tag: 'markdown', content };
+  return { tag: 'markdown', content: normalizeFeishuMarkdown(content) };
 }
 
 /** A markdown element carrying an `element_id`, so it can be driven by the
  * native typewriter stream (cardkit.v1.cardElement.content) on a streaming card. */
 export function mdStream(content: string, elementId: string): CardElement {
-  return { tag: 'markdown', element_id: elementId, content };
+  return { tag: 'markdown', element_id: elementId, content: normalizeFeishuMarkdown(content) };
 }
 
 /**
@@ -131,7 +133,15 @@ export function image(imgKey: string, alt = ''): CardElement {
  * the `note` component; the equivalent is a plain-text block at `notation`
  * size in grey (lark_md so `code`/**bold** still render). */
 export function note(content: string): CardElement {
-  return { tag: 'div', text: { tag: 'lark_md', content, text_size: 'notation', text_color: 'grey' } };
+  return {
+    tag: 'div',
+    text: {
+      tag: 'lark_md',
+      content: normalizeFeishuMarkdown(content),
+      text_size: 'notation',
+      text_color: 'grey',
+    },
+  };
 }
 
 /** One column of a {@link columns} row: an arbitrary element list. */
@@ -303,7 +313,7 @@ export function hr(): CardElement {
 
 /** A small/muted markdown line (notation size) — for status & terminal notes. */
 export function noteMd(content: string): CardElement {
-  return { tag: 'markdown', content, text_size: 'notation' };
+  return { tag: 'markdown', content: normalizeFeishuMarkdown(content), text_size: 'notation' };
 }
 
 export type PanelBorder = 'grey' | 'red' | 'blue';
@@ -323,7 +333,7 @@ export function collapsiblePanel(opts: {
     tag: 'collapsible_panel',
     expanded: opts.expanded,
     header: {
-      title: { tag: 'markdown', content: opts.title },
+      title: { tag: 'markdown', content: normalizeFeishuMarkdown(opts.title) },
       vertical_align: 'center',
       icon: { tag: 'standard_icon', token: 'down-small-ccm_outlined', size: '16px 16px' },
       icon_position: 'follow_text',
@@ -332,7 +342,7 @@ export function collapsiblePanel(opts: {
     border: { color: opts.border, corner_radius: '5px' },
     vertical_spacing: '8px',
     padding: '8px 8px 8px 8px',
-    elements: [{ tag: 'markdown', content: opts.body, text_size: 'notation' }],
+    elements: [{ tag: 'markdown', content: normalizeFeishuMarkdown(opts.body), text_size: 'notation' }],
   };
 }
 
@@ -372,7 +382,7 @@ export function collapsiblePanelEl(opts: {
     ...(opts.elementId ? { element_id: opts.elementId } : {}),
     expanded: opts.expanded,
     header: {
-      title: { tag: 'markdown', content: opts.title },
+      title: { tag: 'markdown', content: normalizeFeishuMarkdown(opts.title) },
       ...(opts.headerWidth ? { width: opts.headerWidth } : {}),
       vertical_align: 'center',
       ...(icon

@@ -124,8 +124,8 @@ import {
 } from '../card/run-card';
 import { buildGoalDoneCard } from '../card/goal-card';
 import { RunCardStream } from '../card/run-card-stream';
-import { buildCleanCard } from '../card/markdown-render';
-import { extractCardFences } from '../card/md-scan';
+import { buildAnswerCards } from '../card/answer-cards';
+import { extractChartFences } from '../card/md-scan';
 import { uploadOutboundImages } from '../card/outbound-images';
 import {
   buildAutoCompactCard,
@@ -4986,17 +4986,19 @@ export function createOrchestrator(
           // final answer's own refs concurrently, and what hasn't landed by then
           // simply renders as text (an `image.create` with no timeout used to leave
           // the card stuck on 「正在输出」with a live ⏹; issue #14 "一显示就卡").
-          // The ```feishu-card fences are hoisted into standalone clean cards here.
+          // The ```feishu-card and ```feishu-chart fences are hoisted into
+          // standalone cards after the run card. Chart JSON is delivery data,
+          // never prose, so strip it from file/image/run-card inputs.
           // Best-effort throughout: an unresolved ref renders as text, a failed
           // card is logged.
           const answerText = finalMessageText(rc.rs);
-          rc.localFiles = await outboundFiles.prepare(answerText, {
+          const answerBody = extractChartFences(answerText).stripped;
+          rc.localFiles = await outboundFiles.prepare(answerBody, {
             messageId: finalMsgId, chatId: opts.chatId, cwd: runCwd,
             mode: opts.mode ?? DEFAULT_PERMISSION_MODE, requesterOpenId: currentTurn.requesterOpenId,
             replyInThread: !opts.flat, cardId: stream.getCardId(),
           }, (elementId, element) => stream.updateElement(channel, elementId, element));
-          const { fences } = extractCardFences(answerText);
-          rc.images = await stream.settleImages(answerText);
+          rc.images = await stream.settleImages(answerBody);
 
           // terminal whole-card update: final render with streaming off (clears the
           // typewriter cursor) and no ⏹ button. Remove the callback before freezing
@@ -5035,11 +5037,18 @@ export function createOrchestrator(
           runsByCard.delete(cardMsgId);
           promoteCard(finalMsgId, rc);
 
-          for (const fence of fences) {
+          const delivery = buildAnswerCards(answerText, rc.images);
+          if (delivery.chartSkipped) {
+            log.warn('card', 'chart-card-skipped', { reason: delivery.chartSkipped });
+          }
+          if (delivery.ignoredCharts) {
+            log.warn('card', 'chart-card-ignored', { count: delivery.ignoredCharts });
+          }
+          for (const item of delivery.cards) {
             try {
-              await sendManagedCard(channel, opts.chatId, buildCleanCard(fence, rc.images), finalMsgId, !opts.flat);
+              await sendManagedCard(channel, opts.chatId, item.card, finalMsgId, !opts.flat);
             } catch (err) {
-              log.fail('card', err, { phase: 'clean-card' });
+              log.fail('card', err, { phase: item.kind === 'chart' ? 'chart-card' : 'clean-card' });
             }
           }
           if (topicThreadId) {
@@ -5310,12 +5319,13 @@ export function createOrchestrator(
       ctx.render.finalize();
       ctx.rc.rs = ctx.render.snapshot();
       const answerText = finalMessageText(ctx.rc.rs);
-      ctx.rc.localFiles = await outboundFiles.prepare(answerText, {
+      const answerBody = extractChartFences(answerText).stripped;
+      ctx.rc.localFiles = await outboundFiles.prepare(answerBody, {
         messageId: ctx.cardMsgId, chatId: opts.chatId, cwd: runCwd,
         mode: opts.mode ?? DEFAULT_PERMISSION_MODE, requesterOpenId: opts.requesterOpenId,
         replyInThread: !opts.flat, cardId: ctx.stream.getCardId(),
       }, (elementId, element) => ctx.stream!.updateElement(channel, elementId, element));
-      ctx.rc.images = await ctx.stream.settleImages(answerText);
+      ctx.rc.images = await ctx.stream.settleImages(answerBody);
       await ctx.stream.updateCard(channel, buildRunCard(ctx.rc));
       runsByCard.delete(ctx.cardMsgId);
       promoteCard(ctx.cardMsgId, ctx.rc);

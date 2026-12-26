@@ -22,6 +22,9 @@ export const LINK_RE = /\[([^\]]*)\]\(\s*(<[^>]+>|[^)\s]+)\s*\)/g;
 /** A ```feishu-card fenced block; group 1 = the inner markdown. */
 const FENCE_RE = /```feishu-card[^\n]*\n([\s\S]*?)```/g;
 
+/** A ```feishu-chart fenced block; group 1 = the inner chart envelope JSON. */
+const CHART_FENCE_RE = /```feishu-chart[^\n]*\n([\s\S]*?)```/g;
+
 /** Strip optional `<…>` wrapping and surrounding space from a markdown src. */
 export function cleanSrc(raw: string): string {
   let s = raw.trim();
@@ -156,14 +159,27 @@ export function imageSources(text: string): string[] {
  * shows a card spec as a raw code block — it's rendered as a clean card
  * instead).
  */
-export function extractCardFences(text: string): { fences: string[]; stripped: string } {
+function extractFences(text: string, source: RegExp): { fences: string[]; stripped: string } {
   const fences: string[] = [];
-  const re = new RegExp(FENCE_RE.source, 'g');
+  const re = new RegExp(source.source, 'g');
   const stripped = text.replace(re, (_full, inner: string) => {
     fences.push(inner.trim());
     return '';
   });
   return { fences, stripped };
+}
+
+export function extractCardFences(text: string): { fences: string[]; stripped: string } {
+  return extractFences(text, FENCE_RE);
+}
+
+/**
+ * Pull every ```feishu-chart fence out of `text`. The chart envelope is kept
+ * for the terminal chart-card renderer; the stripped body is what the normal
+ * run card may display. Chart JSON must never leak into the streaming card.
+ */
+export function extractChartFences(text: string): { fences: string[]; stripped: string } {
+  return extractFences(text, CHART_FENCE_RE);
 }
 
 /** Inline-code span around `text`, fenced long enough to survive backticks

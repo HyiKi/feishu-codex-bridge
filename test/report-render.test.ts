@@ -86,6 +86,12 @@ describe('renderReport — 链接只保留能打开的', () => {
     expect(JSON.stringify(out)).not.toContain('feishu-card');
   });
 
+  it('drops a ```feishu-chart fence from the report body', () => {
+    const out = els('正文\n\n```feishu-chart\n{"chart_spec":{"type":"line","data":[{"values":[{"x":1}]}]}}\n```');
+    expect(JSON.stringify(out)).not.toContain('feishu-chart');
+    expect(JSON.stringify(out)).not.toContain('chart_spec');
+  });
+
   it('只有围栏的正文不留空 markdown 元素', () => {
     const out = els('```feishu-card\n# T\n```');
     expect(out).toEqual([]);

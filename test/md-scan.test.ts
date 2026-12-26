@@ -1,5 +1,12 @@
 import { describe, expect, it } from 'vitest';
-import { codeSpans, extractCardFences, imageSources, splitImageRefs, unresolvedRefText } from '../src/card/md-scan';
+import {
+  codeSpans,
+  extractCardFences,
+  extractChartFences,
+  imageSources,
+  splitImageRefs,
+  unresolvedRefText,
+} from '../src/card/md-scan';
 
 describe('imageSources', () => {
   it('extracts srcs in order, deduped, unwrapping <> and dropping titles', () => {
@@ -41,6 +48,24 @@ describe('extractCardFences', () => {
     const two = '```feishu-card\nA\n```\nmid\n```feishu-card\nB\n```';
     const { fences } = extractCardFences(two);
     expect(fences).toEqual(['A', 'B']);
+  });
+});
+
+describe('extractChartFences', () => {
+  it('pulls chart envelopes and strips them from the text', () => {
+    const text = '结论\n\n```feishu-chart\n{"chart_spec":{"type":"line","data":[{"values":[{"x":1}]}]}}\n```\n\n后记';
+    const { fences, stripped } = extractChartFences(text);
+    expect(fences).toHaveLength(1);
+    expect(fences[0]).toContain('"chart_spec"');
+    expect(stripped).not.toContain('feishu-chart');
+    expect(stripped).toContain('结论');
+    expect(stripped).toContain('后记');
+  });
+
+  it('keeps card fences separate and supports multiple chart fences', () => {
+    const text = '```feishu-card\n# T\nbody\n```\n```feishu-chart\nA\n```\n```feishu-chart\nB\n```';
+    expect(extractChartFences(text).fences).toEqual(['A', 'B']);
+    expect(extractChartFences('plain')).toEqual({ fences: [], stripped: 'plain' });
   });
 });
 

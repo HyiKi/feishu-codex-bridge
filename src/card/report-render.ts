@@ -1,5 +1,5 @@
 import { columns, hr, imagePill, md, table, type CardElement, type TableColumn } from './cards';
-import { cleanSrc, extractCardFences, fileName, imgRe, linkRe, unresolvedRefLabel } from './md-scan';
+import { cleanSrc, extractCardFences, extractChartFences, fileName, imgRe, linkRe, unresolvedRefLabel } from './md-scan';
 import { renderRichText } from './markdown-render';
 
 /**
@@ -145,7 +145,10 @@ function sanitizeLinks(text: string): string {
  * tables, sized markdown for headings, markdown for everything else.
  */
 export function renderReport(text: string, opts: ReportOptions = {}): CardElement[] {
-  const body = extractCardFences(text).stripped;
+  // Chart envelopes are delivery-only; text-card fences are handled by their
+  // own renderer. Strip both before parsing the report body.
+  const withoutCharts = extractChartFences(text).stripped;
+  const body = extractCardFences(withoutCharts).stripped;
   const images = opts.images ?? new Map<string, string>();
   const maxTables = Math.min(opts.maxTables ?? 5, 5);
   const out: CardElement[] = [];

@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
-import { buildCleanCard, renderRichText } from '../src/card/markdown-render';
+import { buildCleanCard } from '../src/card/clean-card';
+import { renderRichText } from '../src/card/markdown-render';
 import { extractCardFences } from '../src/card/md-scan';
 
 /** Collect every element with a given tag from a card body / element list. */
@@ -17,7 +18,15 @@ describe('renderRichText', () => {
   it('plain text → a single markdown element (fast path)', () => {
     const els = renderRichText('就是一段**普通**文字');
     expect(els).toHaveLength(1);
-    expect(els[0]).toMatchObject({ tag: 'markdown', content: '就是一段**普通**文字' });
+    expect(els[0]).toMatchObject({ tag: 'markdown', content: '就是一段 **普通** 文字' });
+  });
+
+  it('adds the boundary spaces Feishu requires for bold without changing code', () => {
+    const els = renderRichText('状态：**正常**，命令 `echo **x**`');
+    expect(els[0]).toMatchObject({
+      tag: 'markdown',
+      content: '状态： **正常** ，命令 `echo **x**`',
+    });
   });
 
   it('a resolved ref becomes a pill titled by its alt, in place', () => {
@@ -111,6 +120,15 @@ describe('renderRichText', () => {
     expect((els[0] as any).content).toContain('答复');
   });
 
+  it('strips ```feishu-chart fences in both live and terminal renders', () => {
+    const text = '结论\n\n```feishu-chart\n{"chart_spec":{"type":"line","data":[{"values":[{"x":1}]}]}}\n```';
+    for (const live of [true, false]) {
+      const json = JSON.stringify(renderRichText(text, new Map(), { live }));
+      expect(json).not.toContain('feishu-chart');
+      expect(json).not.toContain('chart_spec');
+    }
+  });
+
   it('preserves a Feishu mention tag verbatim (so codex can @ a user)', () => {
     const els = renderRichText('已处理完，请验收 <at id=ou_abcd1234></at>');
     expect(els).toHaveLength(1);
@@ -161,6 +179,21 @@ describe('buildCleanCard', () => {
     // the quote block becomes a grey note (div with grey lark_md), not markdown
     const note = els.find((e) => e.tag === 'div' && e.text?.text_color === 'grey');
     expect(note.text.content).toContain('一句话总结');
+  });
+
+  it('renders a Markdown table in the clean text card as a native table', () => {
+    const md = [
+      '# 数据',
+      '',
+      '| 区域 | 订单数 |',
+      '| --- | ---: |',
+      '| AMS | 12 |',
+      '| UK | 8 |',
+    ].join('\n');
+    const card: any = buildCleanCard(md);
+    const tables = tags(card.body.elements, 'table');
+    expect(tables).toHaveLength(1);
+    expect(tables[0].columns.map((c: any) => c.display_name)).toEqual(['区域', '订单数']);
   });
 
   it('a title-only fence still yields a valid non-empty body', () => {
