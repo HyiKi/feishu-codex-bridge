@@ -22,11 +22,11 @@ interface FeishuResponse {
   };
 }
 
-/** Provider error text is untrusted and can echo submitted credentials. */
-export function safeReason(value: unknown, secrets: string[] = []): string {
-  let s = typeof value === 'string' ? value : '';
-  for (const secret of secrets) if (secret) s = s.split(secret).join('[已隐藏]');
-  return s.replace(/[\x00-\x1f\x7f]/g, ' ').slice(0, 240);
+/** A provider can echo the submitted credential in an otherwise useful diagnostic. */
+function providerReason(value: unknown, credential: string): string {
+  const text = typeof value === 'string' ? value : '';
+  const masked = credential ? text.split(credential).join('[已隐藏]') : text;
+  return masked.replace(/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/g, ' ');
 }
 
 async function request(url: string, init: RequestInit): Promise<Response> {
@@ -80,7 +80,7 @@ export function createFeishuVoiceClient(cfg: AppConfig): FeishuVoiceClient {
       throw new VoiceFailure(
         '飞书应用认证失败，请检查该机器人的 App ID 和 App Secret；这不是套餐判定',
         res.status >= 500 ? 'temporary_error' : 'unavailable',
-        { issue: 'authentication', code: String(body.code ?? res.status), detail: safeReason(body.msg, [secret]) },
+        { issue: 'authentication', code: String(body.code ?? res.status), detail: providerReason(body.msg, secret) },
       );
     }
     cached = {
@@ -93,7 +93,7 @@ export function createFeishuVoiceClient(cfg: AppConfig): FeishuVoiceClient {
   function check(res: Response, body: FeishuResponse, accessToken: string): void {
     if (res.ok && body.code === 0) return;
     const code = Number(body.code);
-    const msg = safeReason(body.msg, [accessToken]);
+    const msg = providerReason(body.msg, accessToken);
     const tokenExpired = TOKEN_EXPIRY_CODES.has(code) || res.status === 401;
     if (tokenExpired) cached = undefined;
     const diagnostics = { code: String(body.code ?? res.status), detail: msg };

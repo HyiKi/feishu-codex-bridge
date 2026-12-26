@@ -6,13 +6,12 @@ import { actions, button, card, md, note, type CardObject } from '../card/cards'
 import type { CardDispatcher } from '../card/dispatcher';
 import { sendManagedCard, updateManagedCard } from '../card/managed';
 import { log } from '../core/logger';
+import { redactLocalPaths } from '../core/path-redaction';
 
 export const WRITE_GATE_APPROVE = 'wg.approve';
 export const WRITE_GATE_DENY = 'wg.deny';
 export const WRITE_GATE_DENIED_NOTICE = '当前无权执行此操作，请由管理员操作';
 export const WRITE_GATE_STALE_NOTICE = '这条审批已处理或已失效（bridge 重启过），请让 agent 重新发起';
-const COMMAND_CLIP = 1800;
-
 type Verdict = 'approved' | 'denied';
 
 interface Pending {
@@ -77,10 +76,6 @@ export interface WriteGateCardInput {
   decidedBy?: string;
 }
 
-function clip(text: string, max: number): string {
-  return text.length > max ? `${text.slice(0, max)}\n…（已截断）` : text;
-}
-
 function fence(text: string): string {
   const marker = text.includes('```') ? '````' : '```';
   return `${marker}bash\n${text}\n${marker}`;
@@ -103,7 +98,7 @@ export function buildWriteGateCard(input: WriteGateCardInput): CardObject {
         : '🔐 ERP 写操作待管理员批准';
   const elements = [
     md(`**${title}**`),
-    md(`**命令**\n${fence(clip(redactCommand(input.command), COMMAND_CLIP))}`),
+    md(`**命令**\n${fence(redactLocalPaths(redactCommand(input.command)))}`),
     md(`**判定依据**\n${input.reasons.map((reason) => `- ${reason}`).join('\n')}`),
   ];
   if (status === 'pending') {

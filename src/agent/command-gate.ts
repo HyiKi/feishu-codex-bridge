@@ -310,15 +310,29 @@ export function classifyCommand(command: string, opts: ClassifyOptions = {}): Ga
   return { gated: reasons.size > 0, reasons: [...reasons] };
 }
 
-/** Best-effort secret masking for text shown in a group chat card. */
+// A value can be a shell word, a quoted JSON string or a JSON string inside
+// a double-quoted shell argument. Keep spaces inside quoted secrets masked.
+const QUOTED_VALUE = String.raw`(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|\\"[^\n]*?\\")`;
+const SECRET_VALUE = String.raw`(?:${QUOTED_VALUE}|(?:\\.|[^\s"'\\&])+)`;
+const SECRET_NAME = String.raw`[\w-]*(?:token|secret|password|passwd|pwd|signature|credential|api[_-]?key|access[_-]?key(?:[_-]?id)?|secret[_-]?key|private[_-]?key)`;
+const SECRET_HEADER = new RegExp(
+  String.raw`(\b(?:proxy-authorization|authorization|set-cookie|cookie)(?:\\?["'])?\s*:\s*)(?:${QUOTED_VALUE}|[^"'\n]+)`,
+  'gi',
+);
+const SECRET_FIELD = new RegExp(String.raw`(\b${SECRET_NAME}(?:\\?["'])?\s*[:=]\s*)${SECRET_VALUE}`, 'gi');
+const SECRET_FLAG = new RegExp(
+  String.raw`((?:^|[\s'"])(?:--(?:user|proxy-user|cookie|oauth2-bearer|${SECRET_NAME})(?:\s+|=)|-[ub]\s*))${SECRET_VALUE}`,
+  'gi',
+);
+
+/** Display only. Approval keys and execution always use the unmodified command. */
 export function redactCommand(text: string): string {
   return text
-    .replace(/\b(authorization|proxy-authorization|cookie|set-cookie)(\s*:\s*)[^"'\n]*/gi, '$1$2***')
-    .replace(
-      /\b([\w-]*(?:token|secret|password|passwd|pwd|signature|credential|api[_-]?key|access[_-]?key|secret[_-]?key|private[_-]?key))(["']?\s*[:=]\s*["']?)[^\s"'&,}\\]+/gi,
-      '$1$2***',
-    )
-    .replace(/(\w+:\/\/)([^\s:@/]+):([^\s@/]+)@/g, '$1$2:***@')
-    .replace(/(--user|-u)(\s+)[^\s:]+:\S+/g, '$1$2***')
+    .replace(/(\b[\w+.-]+:\/\/)[^\s/"'@]+@/gi, '$1***@')
+    .replace(/(\/open-apis\/bot\/v2\/hook\/)[^\s"'?&#]+/gi, '$1***')
+    .replace(SECRET_HEADER, '$1***')
+    .replace(/\b(Bearer|Basic)\s+[^\s"']+/gi, '$1 ***')
+    .replace(SECRET_FIELD, '$1***')
+    .replace(SECRET_FLAG, '$1***')
     .replace(/\beyJ[\w-]{10,}\.[\w-]{10,}\.[\w-]*/g, '***');
 }

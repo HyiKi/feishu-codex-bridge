@@ -1,4 +1,4 @@
-/** Persisted diagnostics contain no credentials or transcripts. */
+/** Persisted diagnostics omit transcripts and mask echoed request credentials. */
 export type VoiceState =
   | 'unchecked'
   | 'testing'
@@ -16,7 +16,7 @@ export interface VoiceHealth {
   retryAt?: number;
   issue?: VoiceIssue;
   code?: string;
-  /** Redacted provider diagnostics, shown separately from the actionable explanation. */
+  /** Provider diagnostics, shown separately from the actionable explanation. */
   detail?: string;
 }
 

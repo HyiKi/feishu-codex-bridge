@@ -160,6 +160,12 @@ describe('voice routing and setup', () => {
 
 function response(body: unknown, status = 200, headers?: Record<string, string>) { return new Response(JSON.stringify(body), { status, headers }); }
 describe('provider contracts', () => {
+  it('hides an app credential echoed in authentication errors', async () => {
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValueOnce(response({ code: 1234, msg: 'invalid secret' })));
+    await expect(createFeishuVoiceClient(setup().cfg).checkPermission()).rejects.toMatchObject({
+      diagnostics: { issue: 'authentication', detail: 'invalid [已隐藏]' },
+    });
+  });
   it('sends real PCM speech in the Feishu request contract', async () => {
     const t = setup(); const fetch = vi.fn().mockResolvedValueOnce(response({ code: 0, tenant_access_token: 'token' }))
       .mockResolvedValueOnce(response({ code: 0, data: { scopes: [{ scope_name: 'speech_to_text:speech', grant_status: 1 }] } }))
@@ -185,11 +191,11 @@ describe('provider contracts', () => {
       .mockResolvedValueOnce(response({ code, msg })); vi.stubGlobal('fetch', fetch);
     await expect(createFeishuVoiceClient(setup().cfg).recognize(Buffer.alloc(32))).rejects.toMatchObject({ kind, diagnostics: { code: String(code), ...(issue ? { issue } : {}) } });
   });
-  it('respects Retry-After and redacts secrets in diagnostic details', async () => {
+  it('preserves multi-line provider diagnostics while masking the token and respecting Retry-After', async () => {
     const fetch = vi.fn().mockResolvedValueOnce(response({ code: 0, tenant_access_token: 'private-token' }))
-      .mockResolvedValueOnce(response({ code: 99991400, msg: 'limit private-token' }, 429, { 'Retry-After': '120' })); vi.stubGlobal('fetch', fetch);
+      .mockResolvedValueOnce(response({ code: 99991400, msg: 'limit private-token\nretry later' }, 429, { 'Retry-After': '120' })); vi.stubGlobal('fetch', fetch);
     await expect(createFeishuVoiceClient(setup().cfg).recognize(Buffer.alloc(32))).rejects.toMatchObject({
-      diagnostics: { retryAfterMs: 120_000, detail: 'limit [已隐藏]', issue: 'rate_limit' },
+      diagnostics: { retryAfterMs: 120_000, detail: 'limit [已隐藏]\nretry later', issue: 'rate_limit' },
     });
   });
   it('detects missing permission without making an ASR call or inventing eligibility', async () => {

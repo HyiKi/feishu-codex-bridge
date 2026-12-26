@@ -133,6 +133,18 @@ describe('WriteGate', () => {
     await expect(approver()(req(`/bin/zsh -lc '${WRITE}'`), signal)).resolves.toBe(false);
   });
 
+  it('masks the approval display without changing the authorized command or grant', async () => {
+    const command = WRITE + ' -H "Authorization: Bearer demoValue" -d password=demoPass';
+    await approver()(req(command), signal);
+    await flush();
+    expect(lastCard()).not.toMatch(/demoValue|demoPass/);
+    await click(WRITE_GATE_APPROVE, lastId(), 'ou_admin');
+    await flush();
+    expect(onApproved).toHaveBeenCalledWith(expect.objectContaining({ command }));
+    expect(gate.hasGrant('t1', command)).toBe(true);
+    expect(gate.hasGrant('t1', command.replace('demoPass', 'otherPass'))).toBe(false);
+  });
+
   it('a grant covers only that script and only that thread', async () => {
     await approver()(req(WRITE), signal);
     await flush();
@@ -220,16 +232,30 @@ describe('buildWriteGateCard', () => {
     expect(body).toContain('<at id=ou_b></at>');
     expect(body).toContain('不设时限');
   });
-  it('masks secrets in the shown command and never embeds the command in callback values', () => {
+  it.each(['pending', 'approved', 'denied'] as const)('masks credentials on the %s card and in callback values', (status) => {
     const body = JSON.stringify(
       buildWriteGateCard({
         id: 'abc',
         command: 'curl -X POST -H "Authorization: Bearer s3cr3t.token.value" -d password=hunter2 http://x',
+        status,
         reasons: ['curl 写请求'],
       }),
     );
     expect(body).not.toMatch(/hunter2|s3cr3t/);
+    expect(body).toContain('curl -X POST');
+    expect(body).toContain('http://x');
     for (const value of collect(JSON.parse(body))) expect(Object.keys(value).sort()).toEqual(['__r', 'a', 'id'].filter((k) => k in value).sort());
+  });
+  it('redacts local paths from the command shown to approvers', () => {
+    const body = JSON.stringify(buildWriteGateCard({
+      id: 'abc',
+      command: "/bin/zsh -lc 'cat /Users/example-user/private/secret.txt .agents/skills/foo/SKILL.md'",
+      reasons: ['curl 写请求'],
+    }));
+    expect(body).not.toContain('/Users/example-user');
+    expect(body).not.toContain('.agents/skills');
+    expect(body).toContain('[本机路径]');
+    expect(body).toContain('[工作区路径]');
   });
   it('drops the buttons once decided', () => {
     const body = JSON.stringify(buildWriteGateCard({ id: 'abc', command: 'x', reasons: ['r'], status: 'approved', decidedBy: 'ou_admin' }));

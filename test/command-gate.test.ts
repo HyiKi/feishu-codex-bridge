@@ -173,6 +173,32 @@ describe('command gate: hades-dev', () => {
   });
 });
 
+describe('redactCommand', () => {
+  it('keeps the target and ordinary parameters visible', () => {
+    const masked = redactCommand(
+      'curl -H "Authorization: Bearer abc.def.ghi" -d token=SECRET1 "https://u:pw@host/x?api_key=KEY1&a=1" --user bob:hunter2',
+    );
+    expect(masked).not.toMatch(/SECRET1|hunter2|KEY1|pw@|abc\.def\.ghi/);
+    expect(masked).toContain('host/x?api_key=***&a=1');
+  });
+
+  it.each([
+    'curl -H "X-Request-Signature: privateValue" https://host/path',
+    'curl -H "Cookie: session=abc; k=privateValue" https://host/path',
+    'curl -H "Proxy-Authorization: Basic privateValue" https://host/path',
+    'curl -u "demo:two privateValue" --cookie session=privateValue',
+    'curl --password="two privateValue" --oauth2-bearer privateValue',
+    'export APP_SECRET="two privateValue"; cmd --api-key privateValue',
+    'curl --data \'{"password":"two privateValue", "apiKey":"privateValue"}\'',
+    'curl --data "{\\"access_token\\":\\"two privateValue\\"}"',
+    'curl -X POST https://example.invalid/open-apis/bot/v2/hook/privateValue',
+    'python -c \'headers={"Authorization": "Basic privateValue", "Cookie": "privateValue"}\'',
+    'echo eyJabcdefghij.abcdefghij.privateValue',
+  ])('masks common credential forms in %s', (command) => {
+    expect(redactCommand(command)).not.toContain('privateValue');
+  });
+});
+
 describe('command gate: interpreters and scripts', () => {
   it('does not gate ordinary scripts or one-liners that merely read', () => {
     expect(gated(zsh('python3 -c "print(1)"'))).toBe(false);
@@ -213,18 +239,5 @@ describe('command gate: verdict details', () => {
   });
   it('returns an empty verdict for plain reads', () => {
     expect(classifyCommand('ls', { cwd: '/work', readText })).toEqual({ gated: false, reasons: [] });
-  });
-});
-
-describe('redactCommand', () => {
-  it('masks credentials before a command is shown in a group card', () => {
-    const text = redactCommand(
-      'curl -H "Authorization: Bearer abc.def.ghi" -d token=SECRET1 "https://u:pw@host/x?api_key=KEY1&a=1" --user bob:hunter2',
-    );
-    expect(text).not.toMatch(/SECRET1|hunter2|KEY1|pw@|abc\.def\.ghi/);
-    expect(text).toContain('host/x');
-  });
-  it('masks a signature header value', () => {
-    expect(redactCommand('curl -H "HADES_CIDER_SIGNATURE: s3cr3t" url')).not.toContain('s3cr3t');
   });
 });

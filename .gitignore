@@ -17,6 +17,7 @@ docs/references/
 
 # agent tooling / local state — kept local, never published
 .agents/
+.worktrees/
 .agent-teams/
 .claude/
 .lead-sessions.json
