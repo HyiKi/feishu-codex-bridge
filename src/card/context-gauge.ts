@@ -110,6 +110,19 @@ export function buildCompactedCard(
   return card(els, { summary: '上下文压缩完成' });
 }
 
+/** Terminal state when Codex reports no compaction occurred (e.g. a short or
+ * already-empty conversation). Keeps the card honest instead of claiming a
+ * completed summary. */
+export function buildNothingToCompactCard(): CardObject {
+  return card(
+    [
+      colorNote('ℹ️ 当前没有需要压缩的对话', 'blue'),
+      note('上下文没有发生变化，可以直接继续。'),
+    ],
+    { summary: '无需压缩上下文' },
+  );
+}
+
 /** Terminal "压缩失败" state of the manual `/compact` card. */
 export function buildCompactFailedCard(message: string): CardObject {
   return card([colorNote(`⚠️ 压缩失败：${message}`, 'red')], { summary: '压缩失败' });

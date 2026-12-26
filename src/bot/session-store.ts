@@ -27,6 +27,9 @@ export interface SessionRecord {
   titleJobKey?: string;
   model?: string;
   effort?: ReasoningEffort;
+  /** Set when the user switches models; the next root-cause turn must revalidate
+   * inherited conclusions instead of treating them as confirmed facts. */
+  pendingRevalidation?: boolean;
   /** first user message excerpt, for context */
   summary: string;
   /** createTime (epoch ms) of the most recent message woven into this session —
@@ -213,6 +216,20 @@ export async function patchSession(
     }
     rec.updatedAt = Date.now();
     await write(store);
+  });
+}
+
+/** Remove a persisted topic binding. Used when the agent reports a corrupted
+ * tool-call chain: the next message must start a fresh backend thread instead
+ * of resuming the same broken history. */
+export async function deleteSession(threadId: string): Promise<SessionRecord | undefined> {
+  return withLock(async () => {
+    const store = await read();
+    const idx = store.sessions.findIndex((s) => s.threadId === threadId);
+    if (idx === -1) return undefined;
+    const [removed] = store.sessions.splice(idx, 1);
+    await write(store);
+    return removed;
   });
 }
 

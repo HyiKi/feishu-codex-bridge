@@ -7,6 +7,7 @@ import { steerWithDeadline, isRejectedSteer } from './steer-delivery';
 import { TurnCardEvents, type SteerCardEvent } from './turn-card-events';
 import { runSegment } from '../card/run-segment';
 import { ToolLoopGuard, TOOL_LOOP_NUDGE_TEXT } from './tool-loop-guard';
+import { shouldRevalidate, withRevalidationGate } from './reasoning-guard';
 import {
   buildProgressTitlePrompt,
   ProgressTitleController,
@@ -87,7 +88,14 @@ import { businessSkillsForProject } from '../project/skills';
 import { CardDispatcher } from '../card/dispatcher';
 import { sendManagedCard, updateManagedCard } from '../card/managed';
 import { RunRender } from '../card/run-render';
-import { finalMessageText, initialState, reduce, type RunState } from '../card/run-state';
+import {
+  finalMessageText,
+  initialState,
+  isToolCallChainCorruptError,
+  reduce,
+  TOOL_CHAIN_CORRUPT_NOTICE,
+  type RunState,
+} from '../card/run-state';
 import {
   buildClearedCard,
   buildHelpCard,
@@ -125,6 +133,7 @@ import {
   buildCompactedCard,
   buildCompactingCard,
   buildContextCard,
+  buildNothingToCompactCard,
 } from '../card/context-gauge';
 import { log, withTrace } from '../core/logger';
 import {
@@ -213,6 +222,7 @@ import { refreshBranch } from '../project/announcement';
 import { leaveChat, transferOwnership } from '../project/group-ops';
 import {
   clearSessionTitleJobKey,
+  deleteSession,
   getSession,
   listSessions,
   patchSession,
@@ -1813,6 +1823,16 @@ export function createOrchestrator(
           firstText = firstText.trim() ? `${firstText}\n\n${notice}` : notice;
         }
         const images = [...(currentImages?.images ?? []), ...(ingested.images ?? []), ...threadImageContext.images];
+        if (shouldRevalidate({
+          text,
+          hasPrior: Boolean(prior),
+          modelChanged: Boolean(prior?.pendingRevalidation),
+        })) {
+          firstText = withRevalidationGate(firstText);
+          if (prior?.pendingRevalidation) {
+            await patchSession(sessionKey, { pendingRevalidation: false }).catch(() => undefined);
+          }
+        }
         // Advance the high-water mark so the NEXT turn only catches up新消息.
         // (a brand-new session already wrote it in the upsert above.)
         if (!neverSeen) void patchSession(sessionKey, { lastSeenAt: msg.createTime }).catch(() => undefined);
@@ -2187,6 +2207,7 @@ export function createOrchestrator(
     }
     const reserved: ActiveState = { queue: [], requesterOpenId: msg.senderId };
     active.set(sessionKey, reserved);
+    let handedOff = false;
     void withTrace({ chatId: msg.chatId, msgId: msg.messageId }, async () => {
       try {
         const { thread } = await resolveThread(sessionKey, msg.chatId, {
@@ -2246,20 +2267,70 @@ export function createOrchestrator(
 
         // Pre-compaction occupancy, so the result card can show 旧% → 新%.
         const before = lastUsage.get(sessionKey) ?? null;
+        let compactOk = false;
         try {
           // Resolves only when codex's compaction turn truly finishes (compact()
           // drains the stream to turn/completed), so the card flips at the right
           // time AND no stale `done` leaks into the next turn.
-          const { usage } = await thread.compact();
+          const { compacted, usage } = await thread.compact();
           if (usage) lastUsage.set(sessionKey, { used: usage.usedTokens, window: usage.contextWindow });
           else lastUsage.delete(sessionKey); // refreshes on the next turn's usage event
-          log.info('intake', 'compact', { sessionKey, used: usage?.usedTokens ?? null, before: before?.used ?? null });
-          await settle(buildCompactedCard(usage, before));
+          log.info('intake', 'compact', {
+            sessionKey,
+            compacted,
+            used: usage?.usedTokens ?? null,
+            before: before?.used ?? null,
+          });
+          await settle(compacted ? buildCompactedCard(usage, before) : buildNothingToCompactCard());
+          compactOk = true;
         } catch (err) {
           const m = err instanceof Error ? err.message : String(err);
           const unsupported = /method not found|-32601|unknown (method|request)/i.test(m);
           log.fail('intake', err, { phase: 'compact' });
           await settle(buildCompactFailedCard(unsupported ? '当前 codex 版本不支持 /compact，请升级后再试。' : m));
+        }
+
+        // Messages that arrived during compaction were validated and queued
+        // onto this reservation. On success, run them through the normal run
+        // loop instead of dropping them. `launchRun` reuses this reserved
+        // ActiveState and consumes any remaining queue after this first turn.
+        if (compactOk && reserved.queue.length > 0) {
+          const next = reserved.queue[0]!;
+          try {
+            const [rec, project] = await Promise.all([getSession(sessionKey), getProjectByChatId(msg.chatId)]);
+            reserved.queue.shift();
+            const launchOpts: LaunchOpts = {
+              voice: next.voice,
+              chatId: msg.chatId,
+              replyTo: msg.messageId,
+              replyInThread: inThread,
+              flat: !inThread,
+              thread,
+              firstText: next.input.text ?? '',
+              images: next.input.images,
+              knownThreadId: sessionKey,
+              model: rec?.model,
+              effort: rec?.effort,
+              cwd: rec?.cwd ?? project?.cwd ?? fallbackCwd,
+              mode: perm.mode,
+              businessMode: effectiveAnswerStyle(project) === 'business',
+              summary: next.summary ?? '(本轮任务)',
+              requesterOpenId: next.requesterOpenId,
+              requestedAt: next.requestedAt,
+              roleSuffix: perm.roleSuffix,
+              backendId: rec?.backend ?? project?.backend,
+              titleJobKey: rec?.titleJobKey,
+              titleSource: next.titleSource,
+              firstRec: rec ?? null,
+            };
+            handedOff = true;
+            await trackRun(launchRun(launchOpts));
+            if (active.get(sessionKey) === reserved) active.delete(sessionKey);
+          } catch (err) {
+            handedOff = false;
+            log.fail('intake', err, { phase: 'compact-queued-run' });
+            await reply(`❌ 压缩完成，但接续消息启动失败：${err instanceof Error ? err.message : String(err)}`);
+          }
         }
       } catch (err) {
         // pre-card failures (resolveThread 等) have no card to land on — surface
@@ -2267,11 +2338,13 @@ export function createOrchestrator(
         log.fail('intake', err, { phase: 'compact-detached' });
         await reply(`❌ ${err instanceof Error ? err.message : String(err)}`);
       } finally {
-        if (active.get(sessionKey) === reserved) active.delete(sessionKey);
-        // Messages that queued onto the reservation during compaction never ran —
-        // say so instead of dropping them silently (same contract as a killed run).
-        if (reserved.queue.length > 0) {
-          await reply(`⚠️ 压缩期间收到的 ${reserved.queue.length} 条消息未进入会话，请重发。`);
+        if (!handedOff) {
+          if (active.get(sessionKey) === reserved) active.delete(sessionKey);
+          // Compaction failed (or its handoff failed): never drop queued input
+          // silently. Keep the same explicit contract as a killed run.
+          if (reserved.queue.length > 0) {
+            await reply(`⚠️ 压缩期间收到的 ${reserved.queue.length} 条消息未进入会话，请重发。`);
+          }
         }
       }
     });
@@ -2507,7 +2580,11 @@ export function createOrchestrator(
         if (m && m.supportedEfforts.length && !m.supportedEfforts.includes(state.effort)) {
           state.effort = m.defaultEffort;
         }
-        await patchSession(state.threadId, { model: state.model, effort: state.effort });
+        await patchSession(state.threadId, {
+          model: state.model,
+          effort: state.effort,
+          ...(rec && rec.model !== state.model ? { pendingRevalidation: true } : {}),
+        });
         state.note = `✅ 已切换模型「${m?.displayName ?? option}」，下一轮生效`;
         return buildModelCard(state);
       });
@@ -4852,6 +4929,11 @@ export function createOrchestrator(
           procDead,
         });
         rc.rs = segmentSnapshot();
+        const toolChainCorrupt =
+          rc.rs.terminal === 'error' && isToolCallChainCorruptError(rc.rs.errorMsg);
+        if (toolChainCorrupt) {
+          rc.rs = { ...rc.rs, errorMsg: TOOL_CHAIN_CORRUPT_NOTICE };
+        }
         if (interrupted) log.info('agent', 'interrupt', { graceful: !stopper.forced(), threadId: topicThreadId ?? null });
 
         // A killed turn (watchdog / forced ⏹) leaves codex mid-turn with a
@@ -4866,16 +4948,29 @@ export function createOrchestrator(
         // 进程级死亡（app-server 中途崩溃 → error 卡 / 轮间死 → 空卡，killed=false）
         // 同走回收：立即清出缓存，下一条消息直接经 resolveThread 的 resume 兜底
         // 自愈（快路径的 isAlive 守卫是兜底的兜底）。
-        if (killed || procDead) {
+        if (killed || procDead || toolChainCorrupt) {
           void opts.thread.close().catch(() => undefined);
-          if (topicThreadId) sessions.delete(topicThreadId);
+          if (topicThreadId) {
+            sessions.delete(topicThreadId);
+            if (toolChainCorrupt) {
+              await deleteSession(topicThreadId).catch((err) =>
+                log.fail('agent', err, { phase: 'thread-corrupt-evict', threadId: topicThreadId }),
+              );
+            }
+          }
           // 自愈观测：这里是「kill 中途死」唯一的驱逐点且原先静默——进程死在轮中
           // 时 LIVE 缓存在本轮收尾就清掉，下一条消息的 resolveThread 不会再命中
           // dead-thread-evict（那条只兜「轮间死」）。没有这行，e2e 无法从日志还原
           // 驱逐发生在哪。
           log.info('agent', 'session-evict', {
             threadId: topicThreadId ?? null,
-            reason: timedOut ? 'watchdog-timeout' : procDead ? 'proc-dead' : 'forced-interrupt',
+            reason: toolChainCorrupt
+              ? 'tool-chain-corrupt'
+              : timedOut
+                ? 'watchdog-timeout'
+                : procDead
+                  ? 'proc-dead'
+                  : 'forced-interrupt',
           });
         }
 

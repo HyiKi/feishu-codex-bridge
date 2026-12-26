@@ -4,6 +4,7 @@ import {
   buildCompactedCard,
   buildCompactingCard,
   buildContextCard,
+  buildNothingToCompactCard,
   ctxPercent,
   ctxTier,
   runCardGauge,
@@ -108,5 +109,10 @@ describe('manual /compact card states', () => {
   });
   it('surfaces the failure reason', () => {
     expect(JSON.stringify(buildCompactFailedCard('boom'))).toContain('压缩失败：boom');
+  });
+  it('does not claim success when there was nothing to compact', () => {
+    const json = JSON.stringify(buildNothingToCompactCard());
+    expect(json).toContain('没有需要压缩');
+    expect(json).not.toContain('压缩完成');
   });
 });

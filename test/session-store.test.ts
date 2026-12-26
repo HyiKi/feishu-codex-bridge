@@ -5,6 +5,7 @@ import { afterAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   clearSessionTitleJobKey,
   createSessionTitleJob,
+  deleteSession,
   getSession,
   getSessionTitleJob,
   listSessions,
@@ -70,6 +71,13 @@ describe('session-store', () => {
     await upsertSession(rec('t1', 'cx1b'));
     expect((await getSession('t1'))?.sessionId).toBe('cx1b');
     expect(await listSessions()).toHaveLength(1);
+  });
+
+  it('deleteSession removes the persisted topic binding', async () => {
+    await upsertSession(rec('t-delete', 'cx-delete'));
+    expect((await deleteSession('t-delete'))?.sessionId).toBe('cx-delete');
+    expect(await getSession('t-delete')).toBeUndefined();
+    expect(await deleteSession('t-delete')).toBeUndefined();
   });
 
   // F3 核心：并发 upsert 不同 threadId，无锁版会基于同一旧快照后写覆盖前写丢绑定。

@@ -71,6 +71,11 @@ export async function startBridge(opts: BridgeOptions): Promise<BridgeHandle> {
     // takes the SDK's pure-serial branch (dedup + chat queue stay on); double
     // sends are already prevented by startReservedRun's synchronous booking.
     safety: { batch: { text: { delayMs: 0 } } },
+    // The SDK only enables its pong watchdog when this is set. Without it, a
+    // half-dead WebSocket can look "connected" while Feishu reports the card
+    // callback service offline. A missing pong/inbound frame within 30s now
+    // terminates the socket and triggers the normal reconnect path.
+    wsConfig: { pingTimeout: 30 },
   });
 
   // Local CLI agent bridge (Claude Code / Codex hooks → owner DM). Always create

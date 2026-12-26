@@ -127,7 +127,7 @@ const READ_HISTORY_TIMEOUT_MS = 20_000;
 
 /** Hard ceiling on a manual compaction (an LLM summarization turn) so a wedged
  * codex can't hang the "压缩中" card forever. */
-const COMPACT_TIMEOUT_MS = 120_000;
+const COMPACT_TIMEOUT_MS = 10 * 60_000;
 
 /** Keep the auxiliary title turn bounded. This mirrors Codex App's short-lived
  * background title job; the dedicated app-server process is always closed in a
@@ -147,6 +147,13 @@ function toUserInput(input: AgentInput, skills: readonly AgentSkill[] = []): unk
   for (const path of input.images ?? []) out.push({ type: 'localImage', path });
   for (const skill of skills) out.push({ type: 'skill', name: skill.name, path: skill.path });
   return out;
+}
+
+function formatCodexError(message: string): string {
+  if (/ActiveTurnNotSteerable\s*\{\s*turn_kind:\s*Compact/i.test(message)) {
+    return '当前会话正在压缩上下文，请等压缩完成后再发送消息。';
+  }
+  return message;
 }
 
 /** Narrow structural surface used by the isolated title job (and its mocks). */
@@ -303,6 +310,10 @@ function withTitleDeadline<T>(work: Promise<T>, timeoutMs = TITLE_GENERATION_TIM
 
 class CodexThread implements AgentThread {
   private currentTurnId: string | undefined;
+  /** Turn ids already observed on this thread. A compact operation must ignore
+   * stale notifications for these turns even if the shared queue still holds a
+   * trailing terminal event from a previous failed turn. */
+  private readonly seenTurnIds = new Set<string>();
 
   constructor(
     private readonly client: AppServerClient,
@@ -357,9 +368,10 @@ class CodexThread implements AgentThread {
       try {
         const result = await started;
         if ('error' in result) {
-          yield { type: 'error', message: result.error.message, willRetry: false };
+          yield { type: 'error', message: formatCodexError(result.error.message), willRetry: false };
           return;
         }
+        self.seenTurnIds.add(result.turnId);
         // Do not race stream.next() with start failure: the losing read would
         // remain queued and steal the next request's first notification.
         for await (const notification of self.client.stream()) {
@@ -372,9 +384,18 @@ class CodexThread implements AgentThread {
           lastActivityAt = Date.now();
           const ev = mapNotification(notification);
           if (!ev) continue;
-          if (ev.type === 'done' || (ev.type === 'error' && !ev.willRetry)) {
+          if (ev.type === 'done') {
             activeTurnId = undefined; // no steering during terminal-card I/O
             yield ev;
+            return;
+          }
+          if (ev.type === 'error' && !ev.willRetry) {
+            activeTurnId = undefined;
+            yield ev;
+            // A failed turn can be followed by turn/completed. Drain that
+            // matching terminal before returning so it cannot be mistaken for
+            // the completion of the next operation (notably /compact).
+            await self.drainTurnTerminal(result.turnId);
             return;
           }
           yield ev;
@@ -442,6 +463,7 @@ class CodexThread implements AgentThread {
           if (!ev) continue;
           if (ev.type === 'turn_started') {
             self.currentTurnId = ev.turnId;
+            self.seenTurnIds.add(ev.turnId);
             armed = true; // a real turn for our goal is running
             turnActive = true;
             yield ev;
@@ -471,7 +493,11 @@ class CodexThread implements AgentThread {
             continue;
           }
           yield ev;
-          if (ev.type === 'error' && !ev.willRetry) return; // a fatal error kills the run
+          if (ev.type === 'error' && !ev.willRetry) {
+            const turnId = self.currentTurnId;
+            if (turnId) await self.drainTurnTerminal(turnId);
+            return; // a fatal error kills the run
+          }
         }
       } finally {
         await stream.return?.();
@@ -497,51 +523,139 @@ class CodexThread implements AgentThread {
     await this.client.request('turn/interrupt', { threadId: this.sessionId, turnId });
   }
 
+  /** Consume a failed turn's trailing terminal notification, bounded so a
+   * missing terminal cannot hang a failed run. */
+  private async drainTurnTerminal(turnId: string, graceMs = 2_000): Promise<void> {
+    const iterator = this.client.stream()[Symbol.asyncIterator]();
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      await Promise.race([
+        (async () => {
+          for (;;) {
+            const step = await iterator.next();
+            if (step.done) return;
+            const n = step.value;
+            if (n.method !== 'turn/completed') continue;
+            if (n.params.threadId === this.sessionId && n.params.turn.id === turnId) return;
+          }
+        })(),
+        new Promise<void>((resolve) => {
+          timer = setTimeout(resolve, graceMs);
+        }),
+      ]);
+    } finally {
+      if (timer) clearTimeout(timer);
+      await iterator.return?.();
+    }
+  }
+
   async compact(): Promise<CompactResult> {
     // thread/compact/start only ACKS the kickoff; compaction then runs as a
-    // background turn and ends with turn/completed (done). We MUST drain the
-    // stream to that terminal — both so the caller knows compaction truly
-    // finished (its "压缩中" card can flip to "压缩完成"), and so a trailing
-    // turn/completed doesn't leak into the NEXT real turn's stream (which would
-    // read a premature `done` and reply "未返回内容"). Mirrors runStreamed's
-    // start-race so an immediate rejection (e.g. unsupported on old codex)
-    // surfaces instead of hanging.
+    // background turn and ends with turn/completed. A previous failed turn can
+    // leave a trailing turn/completed in the shared notification queue, so
+    // only notifications received after this request count. We also wait for
+    // the new compact turn's turn/started and match its turn id before
+    // accepting a terminal.
+    const cursor = this.client.notificationCursor();
+    const startedAt = Date.now();
     let startError: Error | undefined;
-    const startFailed: Promise<'start-failed'> = new Promise((resolve) => {
-      this.client.request('thread/compact/start', { threadId: this.sessionId }).then(undefined, (err: unknown) => {
+    const start = this.client.request('thread/compact/start', { threadId: this.sessionId })
+      .then(() => 'ack' as const)
+      .catch((err: unknown) => {
         startError = err instanceof Error ? err : new Error(String(err));
         log.fail('agent', startError, { phase: 'thread/compact/start' });
-        resolve('start-failed');
+        return 'start-failed' as const;
       });
-    });
     let timer: ReturnType<typeof setTimeout> | undefined;
     const timeout: Promise<'timeout'> = new Promise((resolve) => {
       timer = setTimeout(() => resolve('timeout'), COMPACT_TIMEOUT_MS);
     });
 
-    const stream = this.client.stream()[Symbol.asyncIterator]();
+    const stream = this.client.stream(cursor)[Symbol.asyncIterator]();
     let compacted = false;
     let usage: CompactResult['usage'] = null;
+    let compactTurnId: string | undefined;
     try {
+      const first = await Promise.race([start, timeout]);
+      if (first === 'timeout') {
+        void this.close().catch(() => undefined);
+        throw new Error(`压缩超时（codex 未在 ${COMPACT_TIMEOUT_MS / 1000}s 内完成）`);
+      }
+      if (first === 'start-failed') throw startError ?? new Error('thread/compact/start 请求失败');
+
       while (true) {
-        const step = await Promise.race([stream.next(), startFailed, timeout]);
-        if (step === 'start-failed') throw startError ?? new Error('thread/compact/start 请求失败');
+        const step = await Promise.race([stream.next(), timeout]);
         if (step === 'timeout') {
           void this.close().catch(() => undefined);
           throw new Error(`压缩超时（codex 未在 ${COMPACT_TIMEOUT_MS / 1000}s 内完成）`);
         }
-        if (step.done) break;
-        const ev = mapNotification(step.value);
-        if (!ev) continue;
-        if (ev.type === 'context_usage') usage = { usedTokens: ev.usedTokens, contextWindow: ev.contextWindow };
-        else if (ev.type === 'context_compacted') compacted = true;
-        else if (ev.type === 'error' && !ev.willRetry) throw new Error(ev.message);
-        else if (ev.type === 'done') break;
+        if (step.done) throw new Error('Codex 连接在压缩完成前关闭');
+        const notification = step.value;
+        const p = notification.params as {
+          threadId?: string;
+          turnId?: string;
+          turn?: Turn;
+          item?: { type?: string };
+          tokenUsage?: { last?: { totalTokens?: number }; modelContextWindow?: number | null };
+          error?: { message?: string };
+          willRetry?: boolean;
+        };
+        if (p.threadId && p.threadId !== this.sessionId) continue;
+
+        if (notification.method === 'turn/started') {
+          const id = p.turn?.id;
+          if (id && !this.seenTurnIds.has(id)) compactTurnId ??= id;
+          continue;
+        }
+
+        if (
+          notification.method === 'thread/compacted'
+          || (notification.method === 'item/completed' && p.item?.type === 'contextCompaction')
+        ) {
+          const tid = p.turnId;
+          if (!tid || this.seenTurnIds.has(tid)) continue;
+          compactTurnId ??= tid;
+          if (compactTurnId === tid) compacted = true;
+          continue;
+        }
+
+        // Ignore stale terminal/error/usage events until the compact turn is known.
+        if (!compactTurnId) continue;
+        if (p.turnId && p.turnId !== compactTurnId) continue;
+        if (p.turn?.id && p.turn.id !== compactTurnId) continue;
+
+        if (notification.method === 'thread/tokenUsage/updated') {
+          const tokens = p.tokenUsage?.last?.totalTokens;
+          const window = p.tokenUsage?.modelContextWindow;
+          if (typeof tokens === 'number') {
+            usage = { usedTokens: tokens, contextWindow: typeof window === 'number' ? window : null };
+          }
+          continue;
+        }
+        if (notification.method === 'error') {
+          if (!p.willRetry) throw new Error(formatCodexError(p.error?.message ?? '压缩失败'));
+          continue;
+        }
+        if (notification.method === 'turn/completed') {
+          const status = p.turn?.status;
+          if (status && status !== 'completed') {
+            throw new Error(formatCodexError(p.turn?.error?.message ?? `压缩失败（${status}）`));
+          }
+          this.seenTurnIds.add(compactTurnId);
+          break;
+        }
       }
     } finally {
       if (timer) clearTimeout(timer);
       await stream.return?.();
     }
+    log.info('agent', 'compact-done', {
+      threadId: this.sessionId,
+      compacted,
+      turnId: compactTurnId ?? null,
+      elapsedMs: Date.now() - startedAt,
+      usedTokens: usage?.usedTokens ?? null,
+    });
     return { compacted, usage };
   }
 

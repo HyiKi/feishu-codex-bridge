@@ -2,13 +2,14 @@ import { UnsentRequestError } from '../src/agent/types';
 import { JsonRpcError } from '../src/agent/codex-appserver/app-server-client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { NormalizedMessage } from '@larksuiteoapi/node-sdk';
-import type { AgentEvent, AgentInput } from '../src/agent/types';
+import type { AgentEvent, AgentInput, CompactResult } from '../src/agent/types';
 
 const fake = vi.hoisted(() => ({
   groupMode: 'single' as 'single' | 'multi',
   clarifyBeforeAct: false,
   agentInstructions: '',
   answerStyle: 'business' as 'business' | 'technical',
+  pendingRevalidation: false,
   backend: { capabilities: { steer: true }, id: 'codex', listModels: vi.fn(async () => []), resumeThread: vi.fn(), startThread: vi.fn() },
   voice: vi.fn(async (_channel: unknown, msg: NormalizedMessage) => ({ text: '语音正文', voice: { messageId: msg.messageId, text: '语音正文', transcribed: true } })),
   live: vi.fn(),
@@ -34,7 +35,15 @@ vi.mock('../src/project/registry', async (original) => ({
 }));
 vi.mock('../src/bot/session-store', async (original) => ({
   ...await original<object>(),
-  getSession: async () => ({ threadId: 'topic', chatId: 'chat', sessionId: 'host', backend: 'codex', cwd: '/test', summary: '' }),
+  getSession: async () => ({
+    threadId: 'topic',
+    chatId: 'chat',
+    sessionId: 'host',
+    backend: 'codex',
+    cwd: '/test',
+    summary: '',
+    pendingRevalidation: fake.pendingRevalidation,
+  }),
   patchSession: async () => undefined,
   upsertSession: async () => undefined,
 }));
@@ -70,6 +79,7 @@ function deferred<T>() {
 }
 function thread() {
   const turns: ReturnType<typeof deferred<void>>[] = [];
+  const compactCalls: ReturnType<typeof deferred<CompactResult>>[] = [];
   const consumed: AgentInput[] = [];
   const progress: { queue: AgentEvent[]; wake?: () => void }[] = [];
   const t = {
@@ -77,6 +87,11 @@ function thread() {
     close: vi.fn(async () => { for (const turn of turns) turn.resolve(); }),
     abort: vi.fn(async () => undefined),
     steer: vi.fn(async (_input: AgentInput, _id: string): Promise<void> => undefined),
+    compact: vi.fn(() => {
+      const end = deferred<CompactResult>();
+      compactCalls.push(end);
+      return end.promise;
+    }),
     runStreamed(input: AgentInput) {
       consumed.push(input);
       const end = deferred<void>();
@@ -101,7 +116,7 @@ function thread() {
       };
     },
   };
-  return { t, turns, consumed, emit(event: AgentEvent, index = 0) {
+  return { t, turns, compactCalls, consumed, emit(event: AgentEvent, index = 0) {
     progress[index]!.queue.push(event); progress[index]!.wake?.();
   } };
 }
@@ -125,6 +140,7 @@ beforeEach(() => {
   fake.clarifyBeforeAct = false;
   fake.agentInstructions = '';
   fake.answerStyle = 'business';
+  fake.pendingRevalidation = false;
   fake.voice.mockReset().mockImplementation(async (_channel, msg) => voiceResult('语音正文', msg.messageId));
   fake.backend.capabilities.steer = true;
   fake.final.mockReset().mockResolvedValue(true);
@@ -140,24 +156,24 @@ afterEach(async () => {
 const until = (check: () => void) => vi.waitFor(check, { interval: 5 });
 
 describe('message queue lifecycle', () => {
-  it('soft-nudges once after eight silent tool calls without reattaching skills', async () => {
+  it('soft-nudges once after twenty silent tool calls without reattaching skills', async () => {
     const run = thread();
     fake.backend.resumeThread.mockResolvedValue(run.t);
     const o = setup('queue');
 
     await o.onMessage(message('analyze this'));
     await until(() => expect(run.consumed).toHaveLength(1));
-    for (let i = 0; i < 8; i += 1) {
+    for (let i = 0; i < 20; i += 1) {
       run.emit({ type: 'tool_use', itemId: `tool-${i}`, title: `query-${i}`, kind: 'tool' });
     }
     await until(() => expect(run.t.steer).toHaveBeenCalledTimes(1));
     expect(run.t.steer).toHaveBeenCalledWith(
-      expect.objectContaining({ text: expect.stringContaining('Bridge 运行提示') }),
+      expect.objectContaining({ text: expect.stringContaining('Bridge 进度检查') }),
       'turn-1',
       { includeSkills: false },
     );
 
-    run.emit({ type: 'tool_use', itemId: 'tool-9', title: 'query-9', kind: 'tool' });
+    run.emit({ type: 'tool_use', itemId: 'tool-21', title: 'query-21', kind: 'tool' });
     await Promise.resolve();
     expect(run.t.steer).toHaveBeenCalledTimes(1);
     run.turns[0]!.resolve();
@@ -216,6 +232,30 @@ describe('message queue lifecycle', () => {
     run.turns[0]!.resolve();
   });
 
+  it('injects the revalidation gate on an explicit final-cause confirmation', async () => {
+    const run = thread();
+    fake.backend.resumeThread.mockResolvedValue(run.t);
+    const o = setup('queue');
+
+    await o.onMessage(message('确认最终原因给我'));
+    await until(() => expect(run.consumed).toHaveLength(1));
+    expect(run.consumed[0]?.text).toContain('Bridge 复验要求');
+    expect(run.consumed[0]?.text).toContain('确认最终原因给我');
+    run.turns[0]!.resolve();
+  });
+
+  it('injects the revalidation gate after a model switch for root-cause questions', async () => {
+    fake.pendingRevalidation = true;
+    const run = thread();
+    fake.backend.resumeThread.mockResolvedValue(run.t);
+    const o = setup('queue');
+
+    await o.onMessage(message('继续排查这个原因'));
+    await until(() => expect(run.consumed).toHaveLength(1));
+    expect(run.consumed[0]?.text).toContain('Bridge 复验要求');
+    run.turns[0]!.resolve();
+  });
+
   it('starts the follow-up when steer rejects after its original consumer has finished', async () => {
     const run = thread();
     fake.backend.resumeThread.mockResolvedValue(run.t);
@@ -232,6 +272,44 @@ describe('message queue lifecycle', () => {
     await until(() => expect(run.consumed).toHaveLength(2));
     expect(run.consumed[1]!.text).toContain('follow-up');
     run.turns[1]!.resolve();
+  });
+
+  it('runs messages queued during /compact after compaction really finishes', async () => {
+    const run = thread();
+    fake.backend.resumeThread.mockResolvedValue(run.t);
+    const o = setup('queue');
+
+    await o.onMessage(message('/compact'));
+    await until(() => expect(run.t.compact).toHaveBeenCalledOnce());
+
+    await o.onMessage(message('继续'));
+    await until(() => expect(fake.log.info).toHaveBeenCalledWith('intake', 'queued', { depth: 1 }));
+    expect(run.consumed).toHaveLength(0);
+
+    run.compactCalls[0]!.resolve({ compacted: true, usage: { usedTokens: 1000, contextWindow: 10_000 } });
+    await until(() => expect(run.consumed).toHaveLength(1));
+    expect(run.consumed[0]!.text).toContain('继续');
+
+    run.turns[0]!.resolve();
+    await until(() => expect(fake.log.info).toHaveBeenCalledWith('card', 'final', expect.anything()));
+    expect(fake.send.mock.calls.some((call) => JSON.stringify(call).includes('未进入会话'))).toBe(false);
+  });
+
+  it('reports queued messages explicitly when compaction fails', async () => {
+    const run = thread();
+    fake.backend.resumeThread.mockResolvedValue(run.t);
+    const o = setup('queue');
+
+    await o.onMessage(message('/compact'));
+    await until(() => expect(run.t.compact).toHaveBeenCalledOnce());
+    await o.onMessage(message('继续'));
+    await until(() => expect(fake.log.info).toHaveBeenCalledWith('intake', 'queued', { depth: 1 }));
+
+    run.compactCalls[0]!.reject(new Error('compact failed'));
+    await until(() =>
+      expect(fake.send.mock.calls.some((call) => JSON.stringify(call).includes('压缩期间收到的 1 条消息未进入会话'))).toBe(true),
+    );
+    expect(run.consumed).toHaveLength(0);
   });
 
   it('queues on the replacement owner if another run starts before steer rejects', async () => {

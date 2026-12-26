@@ -11,7 +11,13 @@ import {
   type CardObject,
 } from './cards';
 import type { ReasoningEffort } from '../agent/types';
-import type { Block, FooterStatus, RunState } from './run-state';
+import {
+  isToolCallChainCorruptError,
+  TOOL_CHAIN_CORRUPT_NOTICE,
+  type Block,
+  type FooterStatus,
+  type RunState,
+} from './run-state';
 import type { LarkChannel } from '@larksuiteoapi/node-sdk';
 import { renderRichText } from './markdown-render';
 import { fileComponentCount, renderFileAnswer, type InlineFiles } from './inline-files';
@@ -343,7 +349,10 @@ function renderTerminal(state: RunState, rc: RunCardState): CardElement[] {
     const idleLabel = s > 0 && s % 60 === 0 ? `${s / 60} 分钟` : `${s} 秒`;
     elements.push(noteMd(`_⏱ ${idleLabel}无响应，已自动终止_`));
   } else if (state.terminal === 'error' && state.errorMsg) {
-    elements.push(noteMd(`⚠️ agent 失败：${state.errorMsg}`));
+    const errorText = isToolCallChainCorruptError(state.errorMsg)
+      ? TOOL_CHAIN_CORRUPT_NOTICE
+      : state.errorMsg;
+    elements.push(noteMd(`⚠️ agent 失败：${errorText}`));
     const advice = errorAdvice(state.errorMsg);
     if (advice) elements.push(noteMd(advice));
   } else if (state.terminal === 'done' && !answer) {
@@ -367,6 +376,9 @@ function renderTerminal(state: RunState, rc: RunCardState): CardElement[] {
  * chain stays codex's own business); unmatched messages get no advice line.
  */
 function errorAdvice(msg: string): string | null {
+  if (isToolCallChainCorruptError(msg)) {
+    return '🧹 已清理损坏的会话上下文；重发本条消息会自动使用新会话。';
+  }
   if (/401|unauthor|not.?logged.?in|login|credential|token.*(expired|invalid)/i.test(msg)) {
     return '🔑 凭证可能已失效：请在部署机上运行 `codex login` 重新登录后重试';
   }

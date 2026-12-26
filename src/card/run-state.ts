@@ -65,6 +65,16 @@ export const initialState: RunState = {
   terminal: 'running',
 };
 
+/** Codex returns this when its request history contains a custom-tool output
+ * whose matching call was dropped (usually after an interrupted resume or a
+ * corrupt compacted history). Resuming that thread repeats the same failure. */
+export function isToolCallChainCorruptError(message: string | undefined): boolean {
+  return /No tool call found for custom tool call output with call_id/i.test(message ?? '');
+}
+
+export const TOOL_CHAIN_CORRUPT_NOTICE =
+  '会话工具调用链已损坏，已自动清理；请重新发送本条消息。';
+
 /** Joined reasoning text across all items (for the reasoning panel body). */
 export function reasoningContent(state: RunState): string {
   return state.reasoning

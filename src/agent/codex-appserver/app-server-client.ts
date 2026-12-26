@@ -92,7 +92,8 @@ export class AppServerClient {
   private buf = '';
   private nextId = 0;
   private readonly pending = new Map<number, Pending>();
-  private readonly notifications = new AsyncQueue<ServerNotification>();
+  private readonly notifications = new AsyncQueue<{ seq: number; notification: ServerNotification }>();
+  private notificationSeq = 0;
   private closed = false;
   private hasExited = false;
   private serverRequestHandler: ServerRequestHandler | undefined;
@@ -199,9 +200,40 @@ export class AppServerClient {
     this.child.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', method, params: params ?? {} })}\n`);
   }
 
+  /** Monotonic cursor for notifications already received. Operations such as
+   * a manual /compact capture this before issuing their RPC and ignore older
+   * buffered events (e.g. a trailing turn/completed from a failed turn). */
+  notificationCursor(): number {
+    return this.notificationSeq;
+  }
+
   /** async-iterate server notifications (closes when the process exits). */
-  stream(): AsyncIterable<ServerNotification> {
-    return this.notifications;
+  stream(afterSeq = 0): AsyncIterable<ServerNotification> {
+    const source = this.notifications;
+    return {
+      [Symbol.asyncIterator](): AsyncIterator<ServerNotification> {
+        const inner = source[Symbol.asyncIterator]();
+        let ended = false;
+        return {
+          async next(): Promise<IteratorResult<ServerNotification>> {
+            if (ended) return { value: undefined as never, done: true };
+            for (;;) {
+              const step = await inner.next();
+              if (step.done) {
+                ended = true;
+                return { value: undefined as never, done: true };
+              }
+              if (step.value.seq > afterSeq) return { value: step.value.notification, done: false };
+            }
+          },
+          async return(): Promise<IteratorResult<ServerNotification>> {
+            ended = true;
+            if (inner.return) return (await inner.return()) as IteratorResult<ServerNotification>;
+            return { value: undefined as never, done: true };
+          },
+        };
+      },
+    };
   }
 
   /** Drop buffered, un-consumed notifications. Used when a prewarmed pool client
@@ -304,7 +336,8 @@ export class AppServerClient {
         const requestId = (msg.params as { requestId?: number | string } | undefined)?.requestId;
         if (requestId !== undefined) this.serverRequests.get(requestId)?.abort();
       }
-      this.notifications.push(msg as unknown as ServerNotification);
+      this.notificationSeq += 1;
+      this.notifications.push({ seq: this.notificationSeq, notification: msg as unknown as ServerNotification });
     }
   }
 

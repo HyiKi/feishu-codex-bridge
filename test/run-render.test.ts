@@ -132,6 +132,22 @@ describe('buildRunCard — fatal error advice', () => {
     expect(JSON.stringify(buildRunCard({ rs: fatal('fetch failed: ETIMEDOUT') }))).toContain('重发本条消息');
   });
 
+  it('hides the raw orphan-tool-call JSON and tells the user the session was reset', () => {
+    const raw = JSON.stringify({
+      error: {
+        message: 'No tool call found for custom tool call output with call_id call_deadbeef.',
+        type: 'invalid_request_error',
+      },
+      headers: { 'x-codex-credits-balance': '0' },
+      status: 400,
+    });
+    const json = JSON.stringify(buildRunCard({ rs: fatal(raw) }));
+    expect(json).toContain('会话工具调用链已损坏');
+    expect(json).toContain('重发本条消息');
+    expect(json).not.toContain('call_deadbeef');
+    expect(json).not.toContain('x-codex-credits-balance');
+  });
+
   it('keeps the bare message when no pattern matches', () => {
     const json = JSON.stringify(buildRunCard({ rs: fatal('boom') }));
     expect(json).toContain('agent 失败：boom');
